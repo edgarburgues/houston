@@ -87,6 +87,8 @@ fn probe_token(token: &str, timeout: Duration) -> Result<Windows, ProbeErr> {
 /// decoder silently treats null as the zero value, so v1 tolerated it; serde's
 /// `default` only covers ABSENT fields, so a bare `String` here REJECTS null and
 /// fails the whole probe — which is what made healthy accounts read as "off".
+/// The same goes for a whole window: some plans (enterprise seats) have no
+/// weekly limit and get `"seven_day": null`, so the windows are Options too.
 /// Pure, so the shape is unit-tested without the network.
 fn parse_usage(text: &str) -> Result<Windows, String> {
     #[derive(Deserialize, Default)]
@@ -98,15 +100,16 @@ fn parse_usage(text: &str) -> Result<Windows, String> {
     #[derive(Deserialize, Default)]
     #[serde(default)]
     struct Resp {
-        five_hour: Win,
-        seven_day: Win,
+        five_hour: Option<Win>,
+        seven_day: Option<Win>,
     }
     let r: Resp = serde_json::from_str(text).map_err(|e| format!("decoding usage: {e}"))?;
+    let (five_hour, seven_day) = (r.five_hour.unwrap_or_default(), r.seven_day.unwrap_or_default());
     Ok(Windows {
-        u5: r.five_hour.utilization.unwrap_or(0.0),
-        u7: r.seven_day.utilization.unwrap_or(0.0),
-        r5: parse_reset(r.five_hour.resets_at.as_deref().unwrap_or_default()),
-        r7: parse_reset(r.seven_day.resets_at.as_deref().unwrap_or_default()),
+        u5: five_hour.utilization.unwrap_or(0.0),
+        u7: seven_day.utilization.unwrap_or(0.0),
+        r5: parse_reset(five_hour.resets_at.as_deref().unwrap_or_default()),
+        r7: parse_reset(seven_day.resets_at.as_deref().unwrap_or_default()),
     })
 }
 
@@ -951,6 +954,17 @@ mod tests {
         assert_eq!((sparse.u5, sparse.u7), (0.0, 0.0));
         assert!(parse_usage("{}").is_ok());
         assert!(parse_usage("not json").is_err());
+    }
+
+    #[test]
+    fn null_window_is_tolerated() {
+        // Enterprise seat with no weekly limit: the whole seven_day is null.
+        let real = r#"{"five_hour":{"utilization":40.0,"resets_at":"2026-10-29T16:20:00.072602+00:00"},
+                       "seven_day":null,"seven_day_opus":null}"#;
+        let w = parse_usage(real).expect("a null window must not fail the probe");
+        assert_eq!((w.u5, w.u7), (40.0, 0.0));
+        assert!(w.r5.is_some());
+        assert!(w.r7.is_none());
     }
 
     #[test]
