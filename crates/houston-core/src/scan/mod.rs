@@ -18,34 +18,51 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 /// The subset of a transcript line Houston cares about.
+///
+/// Every field tolerates an explicit `null` (`nullable`): `#[serde(default)]`
+/// only covers a MISSING key, and one `"gitBranch": null` would otherwise throw
+/// away the whole line — prompt, timestamp and all.
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct RawEntry<'a> {
-    #[serde(rename = "type")]
+    #[serde(rename = "type", deserialize_with = "nullable")]
     kind: String,
-    #[serde(rename = "sessionId")]
-    _session_id: String,
+    #[serde(deserialize_with = "nullable")]
     cwd: String,
-    #[serde(rename = "gitBranch")]
+    #[serde(rename = "gitBranch", deserialize_with = "nullable")]
     git_branch: String,
+    #[serde(deserialize_with = "nullable")]
     version: String,
+    #[serde(deserialize_with = "nullable")]
     slug: String,
-    // User-set session name (claude -n / /rename). The spelling has varied
-    // across Claude Code versions; accept both. A top-level "name" is
-    // deliberately NOT read — it's ambiguous with tool/other names.
-    #[serde(rename = "sessionName")]
-    session_name: String,
-    #[serde(rename = "customName")]
-    custom_name: String,
+    // User-set names. Each is a record type of its own, not a field on the
+    // message lines (see compat::ASSUMPTIONS):
+    //   {"type":"custom-title","customTitle":…}  — `claude -n` / `/rename`
+    //   {"type":"agent-name","agentName":…}      — the session's agent name
+    #[serde(rename = "customTitle", deserialize_with = "nullable")]
+    custom_title: String,
+    #[serde(rename = "agentName", deserialize_with = "nullable")]
+    agent_name: String,
+    #[serde(deserialize_with = "nullable")]
     timestamp: String,
-    #[serde(rename = "isMeta")]
+    #[serde(rename = "isMeta", deserialize_with = "nullable")]
     is_meta: bool,
-    #[serde(rename = "aiTitle")]
+    #[serde(rename = "aiTitle", deserialize_with = "nullable")]
     ai_title: String,
-    #[serde(rename = "lastPrompt")]
+    #[serde(rename = "lastPrompt", deserialize_with = "nullable")]
     last_prompt: String,
     #[serde(borrow)]
     message: Option<RawMessage<'a>>,
+}
+
+/// A field that may be absent, `null`, or a value: the first two both read as
+/// the type's default.
+fn nullable<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
 #[derive(Deserialize)]
@@ -59,11 +76,22 @@ struct RawMessage<'a> {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct ContentPart {
-    #[serde(rename = "type")]
+    #[serde(rename = "type", deserialize_with = "nullable")]
     kind: String,
+    #[serde(deserialize_with = "nullable")]
     text: String,
     /// For tool_use parts.
+    #[serde(deserialize_with = "nullable")]
     name: String,
+}
+
+/// Names seen so far in one transcript. The last record of each kind wins: a
+/// second `/rename` replaces the first.
+#[derive(Default)]
+struct Names {
+    custom_title: String,
+    agent_name: String,
+    ai_title: String,
 }
 
 /// Parse one transcript into a Mission. Returns None when the file is
@@ -90,27 +118,37 @@ pub fn parse_file(path: &Path) -> Option<Mission> {
     }
 
     let mut reader = BufReader::with_capacity(1 << 20, f);
-    let mut line = String::new();
+    let mut names = Names::default();
+    let mut line = Vec::new();
     loop {
         line.clear();
-        match reader.read_line(&mut line) {
+        // Bytes, not `read_line`: a line that is not valid UTF-8 (a write torn
+        // by a crash, a pasted binary blob) must cost that line only. With
+        // `read_line` it was an Err that ended the parse, and the truncated
+        // mission was then cached as if it were complete.
+        match reader.read_until(b'\n', &mut line) {
             Ok(0) => break,
             Ok(_) => {
-                let s = line.trim();
+                let Ok(s) = std::str::from_utf8(&line) else { continue };
+                let s = s.trim();
                 if !s.is_empty() {
-                    ingest(&mut m, s);
+                    ingest(&mut m, &mut names, s);
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
-    if m.title.is_empty() {
-        m.title = first_line(&m.first_prompt).to_string();
-    }
-    if !m.name.is_empty() {
-        // An explicit user-set name wins over aiTitle / first prompt.
-        m.title = m.name.clone();
-    }
+    // Precedence: a title the user typed (`/rename`, `-n`) beats the agent's
+    // name, which beats Claude's generated aiTitle, which beats the first prompt.
+    m.name = if !names.custom_title.is_empty() { names.custom_title } else { names.agent_name };
+    m.title = if !m.name.is_empty() {
+        m.name.clone()
+    } else if !names.ai_title.is_empty() {
+        names.ai_title
+    } else {
+        first_line(&m.first_prompt).to_string()
+    };
     // m.cwd currently holds the creation cwd; resolve the dir that actually
     // encodes back to the project folder so `claude --resume` finds the session.
     m.cwd = pathenc::resolve_resume_dir(&m.cwd, &m.last_cwd, &m.project);
@@ -125,7 +163,21 @@ pub(crate) fn mtime_ns(fi: &std::fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
-fn ingest(m: &mut Mission, line: &str) {
+/// One-line display text from a transcript: sanitized at ingestion, so nothing
+/// downstream (TUI, CLI, cache, export list) ever sees a raw escape sequence.
+fn clean(s: &str) -> String {
+    crate::text::sanitize_line(s).trim().to_string()
+}
+
+/// Replace `slot` with the cleaned `value` unless that leaves nothing to show.
+fn keep(slot: &mut String, value: &str) {
+    let v = clean(value);
+    if !v.is_empty() {
+        *slot = v;
+    }
+}
+
+fn ingest(m: &mut Mission, names: &mut Names, line: &str) {
     let Ok(e) = serde_json::from_str::<RawEntry>(line) else {
         return;
     };
@@ -138,28 +190,22 @@ fn ingest(m: &mut Mission, line: &str) {
         m.last_cwd = e.cwd;
     }
     if !e.git_branch.is_empty() {
-        m.git_branch = e.git_branch;
+        m.git_branch = clean(&e.git_branch);
     }
     if !e.version.is_empty() {
-        m.version = e.version;
+        m.version = clean(&e.version);
     }
     if !e.slug.is_empty() {
-        m.slug = e.slug;
-    }
-    if !e.session_name.is_empty() {
-        m.name = e.session_name;
-    } else if !e.custom_name.is_empty() {
-        m.name = e.custom_name;
+        m.slug = clean(&e.slug);
     }
     match e.kind.as_str() {
-        "ai-title" => {
-            if !e.ai_title.is_empty() {
-                m.title = e.ai_title;
-            }
-        }
+        "custom-title" => keep(&mut names.custom_title, &e.custom_title),
+        "agent-name" => keep(&mut names.agent_name, &e.agent_name),
+        "ai-title" => keep(&mut names.ai_title, &e.ai_title),
         "last-prompt" => {
-            if !e.last_prompt.is_empty() {
-                m.last_prompt = e.last_prompt;
+            let txt = crate::text::sanitize_text(&e.last_prompt);
+            if !txt.trim().is_empty() {
+                m.last_prompt = txt;
             }
         }
         "user" => {
@@ -167,7 +213,7 @@ fn ingest(m: &mut Mission, line: &str) {
             if !txt.is_empty() && !e.is_meta {
                 m.user_msgs += 1;
                 if m.first_prompt.is_empty() {
-                    m.first_prompt = txt;
+                    m.first_prompt = crate::text::sanitize_text(&txt);
                 }
             }
             stamp_time(m, &e.timestamp);
@@ -175,7 +221,7 @@ fn ingest(m: &mut Mission, line: &str) {
         "assistant" => {
             m.assistant_msgs += 1;
             for name in tool_names(e.message.as_ref()) {
-                *m.tools.entry(name).or_insert(0) += 1;
+                *m.tools.entry(clean(&name)).or_insert(0) += 1;
             }
             stamp_time(m, &e.timestamp);
         }
@@ -301,20 +347,121 @@ mod tests {
         assert_eq!(m.title, "the real one");
     }
 
+    /// A synthetic transcript with the record shapes a current Claude Code
+    /// writes (2.1.2xx/3xx): name records of their own, attachments, cost and
+    /// request bookkeeping, nulls in places serde used to choke on. The values
+    /// are invented; only the shapes are copied.
+    const CURRENT: &[&str] = &[
+        r#"{"type":"custom-title","customTitle":"first rename","sessionId":"s"}"#,
+        r#"{"type":"agent-name","agentName":"helper","sessionId":"s"}"#,
+        r#"{"type":"permission-mode","permissionMode":"default","sessionId":"s"}"#,
+        r#"{"type":"file-history-snapshot","messageId":"m1","snapshot":{"messageId":"m1","trackedFileBackups":{},"timestamp":"2026-11-01T10:00:00Z"},"isSnapshotUpdate":false}"#,
+        r#"{"parentUuid":null,"isSidechain":false,"promptId":"p1","type":"user","message":{"role":"user","content":"fix the \u001b[31mred\u001b[0m build"},"uuid":"u1","timestamp":"2026-11-01T10:00:00Z","permissionMode":"default","origin":{"kind":"human"},"sessionKind":"interactive","userType":"external","entrypoint":"cli","cwd":"C:\\work\\proj","sessionId":"s","version":"2.1.300","gitBranch":"main"}"#,
+        r#"{"parentUuid":"u1","isSidechain":false,"attachment":{"type":"todo","snapshot":{}},"type":"attachment","uuid":"a1","timestamp":"2026-11-01T10:00:01Z","rendered":[{}],"cwd":"C:\\work\\proj","sessionId":"s","version":"2.1.300","gitBranch":"main"}"#,
+        r#"{"parentUuid":"a1","isSidechain":false,"message":{"model":"m","id":"x","type":"message","role":"assistant","content":[{"type":"thinking","thinking":"…"},{"type":"text","text":"on it"},{"type":"tool_use","id":"t1","name":"Bash","input":{}}],"container":null,"stop_reason":"tool_use","stop_sequence":null,"usage":{}},"type":"assistant","uuid":"r1","timestamp":"2026-11-01T10:00:05Z","cwd":"C:\\work\\proj","sessionId":"s","version":"2.1.300","gitBranch":null}"#,
+        r#"{"type":"ai-title","aiTitle":"Generated title","sessionId":"s"}"#,
+        r#"{"type":"api-request-blob","sessionId":"s","hash":"h","message":{"role":"user","content":[{"type":"text","text":"not a turn"}]}}"#,
+        r#"{"type":"system","subtype":"turn_duration","durationMs":1,"timestamp":"2026-11-01T10:00:06Z","isMeta":true,"cwd":"C:\\work\\proj","sessionId":"s","version":"2.1.300","gitBranch":"main"}"#,
+        r#"{"type":"custom-title","customTitle":"second rename","sessionId":"s"}"#,
+        r#"{"type":"last-prompt","lastPrompt":"fix the build","leafUuid":"r1","sessionId":"s"}"#,
+        r#"{"type":"cost-state","sessionId":"s","totalCostUSD":0.5,"modelUsage":{}}"#,
+    ];
+
     #[test]
-    fn explicit_session_name_beats_ai_title() {
+    fn a_current_transcript_parses_with_its_real_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = write_transcript(tmp.path(), "C--work-proj", "s", CURRENT);
+        let m = parse_file(&p).unwrap();
+        // custom-title beats agent-name and aiTitle, and the LAST rename wins.
+        assert_eq!(m.name, "second rename");
+        assert_eq!(m.title, "second rename");
+        assert_eq!(m.user_msgs, 1, "api-request-blob is not a turn");
+        assert_eq!(m.assistant_msgs, 1, "the assistant line with a null gitBranch is not dropped");
+        assert_eq!(m.tools.get("Bash"), Some(&1));
+        // Sanitized at ingestion: no ESC, and no `[31m` debris either.
+        assert_eq!(m.first_prompt, "fix the red build");
+        assert_eq!(m.last_prompt, "fix the build");
+        assert_eq!(m.git_branch, "main", "a null gitBranch does not clear the branch");
+        assert_eq!(m.version, "2.1.300");
+        assert!(m.last_time.is_some());
+    }
+
+    #[test]
+    fn name_precedence_is_custom_title_then_agent_name_then_ai_title() {
+        let tmp = tempfile::tempdir().unwrap();
+        let only_agent = write_transcript(
+            tmp.path(),
+            "C--x",
+            "a",
+            &[
+                r#"{"type":"ai-title","aiTitle":"generated"}"#,
+                r#"{"type":"agent-name","agentName":"old agent"}"#,
+                r#"{"type":"agent-name","agentName":"new agent"}"#,
+                r#"{"type":"user","message":{"role":"user","content":"hi"}}"#,
+            ],
+        );
+        let m = parse_file(&only_agent).unwrap();
+        assert_eq!(m.title, "new agent");
+        // A rename beats the agent name even when the agent name comes later.
+        let both = write_transcript(
+            tmp.path(),
+            "C--x",
+            "b",
+            &[
+                r#"{"type":"custom-title","customTitle":"mine"}"#,
+                r#"{"type":"agent-name","agentName":"agent"}"#,
+                r#"{"type":"ai-title","aiTitle":"generated"}"#,
+            ],
+        );
+        assert_eq!(parse_file(&both).unwrap().title, "mine");
+        // Neither: the generated title, then the first prompt.
+        let none = write_transcript(tmp.path(), "C--x", "c", &[r#"{"type":"ai-title","aiTitle":"generated"}"#]);
+        assert_eq!(parse_file(&none).unwrap().title, "generated");
+        // A title carrying escapes or bidi controls is cleaned before display.
+        let dirty = write_transcript(
+            tmp.path(),
+            "C--x",
+            "d",
+            &[r#"{"type":"custom-title","customTitle":"\u001b]0;pwned\u0007ok\u202e\u009b2J"}"#],
+        );
+        assert_eq!(parse_file(&dirty).unwrap().title, "ok");
+    }
+
+    /// A torn write in the middle of a transcript costs that line, not the rest
+    /// of the file (which used to be lost AND cached as complete).
+    #[test]
+    fn invalid_utf8_mid_file_skips_only_that_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pdir = tmp.path().join("C--x");
+        std::fs::create_dir_all(&pdir).unwrap();
+        let p = pdir.join("s.jsonl");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"{\"type\":\"user\",\"message\":{\"content\":\"one\"}}\n");
+        bytes.extend_from_slice(b"{\"type\":\"user\",\"message\":{\"content\":\"\xff\xfe broken\"}}\n");
+        bytes.extend_from_slice(b"{\"type\":\"user\",\"message\":{\"content\":\"three\"}}\n");
+        bytes.extend_from_slice(b"{\"type\":\"custom-title\",\"customTitle\":\"after the tear\"}\n");
+        std::fs::write(&p, bytes).unwrap();
+        let m = parse_file(&p).unwrap();
+        assert_eq!(m.user_msgs, 2);
+        assert_eq!(m.title, "after the tear");
+    }
+
+    #[test]
+    fn null_fields_do_not_drop_the_line() {
         let tmp = tempfile::tempdir().unwrap();
         let p = write_transcript(
             tmp.path(),
             "C--x",
             "s",
             &[
-                r#"{"type":"ai-title","aiTitle":"generated"}"#,
-                r#"{"type":"user","sessionName":"my name","message":{"role":"user","content":"hi"}}"#,
+                r#"{"type":"user","cwd":null,"slug":null,"isMeta":null,"timestamp":null,"version":null,"message":{"role":null,"content":[{"type":"text","text":"kept"},{"type":"text","text":null}]}}"#,
+                r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":null},{"type":"tool_use","name":"Read"}]}}"#,
             ],
         );
         let m = parse_file(&p).unwrap();
-        assert_eq!(m.title, "my name");
+        assert_eq!(m.user_msgs, 1);
+        assert_eq!(m.first_prompt, "kept");
+        assert_eq!(m.tools.get("Read"), Some(&1));
     }
 
     #[test]

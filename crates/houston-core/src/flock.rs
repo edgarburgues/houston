@@ -71,24 +71,39 @@ fn stamp(f: &mut File) {
     let _ = f.flush();
 }
 
-/// Take the lock without waiting. `None` means another process holds it.
-pub fn try_acquire(path: &Path) -> Option<Lock> {
-    let mut file = open_lock_file(path).ok()?;
-    // Err is either "held elsewhere" (WouldBlock) or a filesystem that cannot
-    // lock; both mean we did not get it, and treating them alike keeps callers
-    // from proceeding into a critical section they don't own.
-    if file.try_lock().is_err() {
-        return None;
+/// Take the lock without waiting, telling "busy" apart from "broken".
+///
+/// - `Ok(Some(lock))` — ours.
+/// - `Ok(None)` — another holder has it right now; waiting may help.
+/// - `Err(e)` — the lock file could not be opened (missing parent that cannot
+///   be created, permissions, a read-only volume) or the filesystem cannot lock
+///   at all. Waiting will not help, and reporting it as "busy" sends whoever
+///   reads the message looking for a process that does not exist.
+pub fn try_lock(path: &Path) -> std::io::Result<Option<Lock>> {
+    let mut file = open_lock_file(path)?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => return Err(e),
     }
     stamp(&mut file);
-    Some(Lock { file, path: path.to_path_buf() })
+    Ok(Some(Lock { file, path: path.to_path_buf() }))
 }
 
-/// Take the lock, polling for up to `wait` before giving up.
+/// Take the lock without waiting. `None` means we did not get it — held
+/// elsewhere OR impossible to take; both keep the caller out of a critical
+/// section it does not own. Callers that need to say WHICH use `try_lock`.
+pub fn try_acquire(path: &Path) -> Option<Lock> {
+    try_lock(path).ok().flatten()
+}
+
+/// Take the lock, polling for up to `wait` before giving up. A lock that cannot
+/// be taken at all fails at once with the real error instead of waiting out
+/// `wait` and then calling it busy.
 pub fn acquire(path: &Path, wait: Duration) -> std::io::Result<Lock> {
     let deadline = Instant::now() + wait;
     loop {
-        if let Some(l) = try_acquire(path) {
+        if let Some(l) = try_lock(path)? {
             return Ok(l);
         }
         if Instant::now() >= deadline {
@@ -122,6 +137,26 @@ mod tests {
         let _held = try_acquire(&p).unwrap();
         let err = acquire(&p, Duration::from_millis(80)).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn an_unopenable_lock_is_an_error_not_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A regular FILE where the lock's parent directory should be: the lock
+        // file can never be created, which is not the same as somebody holding it.
+        let blocker = tmp.path().join("not-a-dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        let p = blocker.join("x.lock");
+        assert!(try_lock(&p).is_err(), "an open failure must not read as busy");
+        let started = Instant::now();
+        let err = acquire(&p, Duration::from_secs(5)).unwrap_err();
+        assert_ne!(err.kind(), std::io::ErrorKind::WouldBlock, "{err}");
+        assert!(started.elapsed() < Duration::from_secs(2), "it must not wait out the timeout");
+
+        // And busy is still busy.
+        let ok = tmp.path().join("ok.lock");
+        let _held = try_lock(&ok).unwrap().expect("free lock");
+        assert!(try_lock(&ok).unwrap().is_none());
     }
 
     #[test]

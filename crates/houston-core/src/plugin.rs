@@ -101,6 +101,31 @@ impl Plugin {
     }
 }
 
+/// `dir` joined with a manifest's `file`, or `None` when `file` is not a plain
+/// relative path inside `dir`.
+///
+/// Checked by hand on both separators rather than through `Path::components`,
+/// whose answer depends on the OS the binary was built for: on Linux
+/// `C:x.wasm` and `\\host\share\x` are ordinary file names, and a manifest is
+/// the same file everywhere. Rejected: empty, a leading separator (absolute,
+/// rooted or UNC), any `:` (drive prefixes, `C:x` included, and NTFS streams),
+/// and empty, `.`, `..` (or dots-and-spaces) segments.
+pub fn module_path(dir: &Path, file: &str) -> Option<PathBuf> {
+    if file.is_empty() || file.starts_with(['/', '\\']) || file.contains(':') {
+        return None;
+    }
+    let mut out = dir.to_path_buf();
+    for seg in file.split(['/', '\\']) {
+        // Win32 strips trailing dots and spaces, so `...` or `.. ` can resolve
+        // to `..`: a segment made only of those is refused, not just `.`/`..`.
+        if seg.trim_end_matches(['.', ' ']).is_empty() || seg.chars().any(|c| c.is_control()) {
+            return None;
+        }
+        out.push(seg);
+    }
+    Some(out)
+}
+
 pub fn plugins_dir() -> PathBuf {
     store_dir().join("houston2").join("plugins")
 }

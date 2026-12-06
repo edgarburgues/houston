@@ -113,6 +113,24 @@ fn widget_for(id: &str, settings: Option<&serde_json::Value>, plugins: &[Plugin]
                 });
             }
             Runtime::Wasm { file } => {
+                // The manifest is third-party content: `file` may only name a
+                // file inside the plugin's own folder. A UNC path here would
+                // make Windows open `\\host\share`, handing the user's NTLM hash
+                // to whoever runs that host; `..` or an absolute path would load
+                // a module from anywhere.
+                let Some(module) = module_path(&p.dir, file) else {
+                    return Box::new(BlockedWidget {
+                        id: id.to_string(),
+                        settings: settings.cloned(),
+                        headline: format!("{}: `file` must stay inside the plugin folder", p.manifest.name),
+                        detail: vec![
+                            format!("the manifest asks for {:?};", houston_core::segments::sanitize(file, 60)),
+                            "only a relative path like \"plugin.wasm\" is accepted —".into(),
+                            "no drive, no UNC share, no `..`.".into(),
+                        ],
+                        action: Some("fix the manifest's \"file\"".into()),
+                    });
+                };
                 // Isolated in its own process, re-invoking this binary as
                 // `houston wasm-host <module>`: a guest that loops forever gets
                 // KILLED instead of pegging a core for the rest of the session
@@ -121,7 +139,7 @@ fn widget_for(id: &str, settings: Option<&serde_json::Value>, plugins: &[Plugin]
                 let host = std::env::current_exe().map(|exe| {
                     houston_plugins::ProcHost::new(
                         exe,
-                        p.dir.join(file),
+                        module,
                         houston_plugins::DEFAULT_TIMEOUT,
                     )
                 });
@@ -139,6 +157,10 @@ fn widget_for(id: &str, settings: Option<&serde_json::Value>, plugins: &[Plugin]
     }
     Box::new(MissingWidget { id: id.to_string(), settings: settings.cloned() })
 }
+
+/// Plain-relative-path check for a manifest's `file`; lives in core so every
+/// loader of a manifest applies the same rule.
+pub(crate) use houston_core::plugin::module_path;
 
 fn size_from(s: SizeSpec) -> Size {
     match s {
@@ -173,6 +195,7 @@ pub fn build_tree(node: &LayoutNode, plugins: &[Plugin]) -> Node {
                 .iter()
                 .map(|c| (size_from(c.size), build_tree(&c.node, plugins)))
                 .collect(),
+            show_from: children.iter().map(|c| c.show_from).collect(),
         },
     }
 }
@@ -186,14 +209,22 @@ pub fn build_tree(node: &LayoutNode, plugins: &[Plugin]) -> Node {
 pub fn to_layout(node: &Node) -> LayoutNode {
     match node {
         Node::Pane(w) => LayoutNode::Pane { widget: w.id().to_string(), settings: w.settings() },
-        Node::Split { dir, children } => LayoutNode::Split {
+        // `showFrom` round-trips: persist rebuilds the layout from this tree on
+        // every save, so dropping it here would delete the ultrawide column the
+        // first time a border was dragged.
+        Node::Split { dir, children, show_from } => LayoutNode::Split {
             dir: match dir {
                 Direction::Horizontal => Dir::Row,
                 Direction::Vertical => Dir::Col,
             },
             children: children
                 .iter()
-                .map(|(sz, n)| LayoutChild { size: size_to(*sz), node: to_layout(n) })
+                .enumerate()
+                .map(|(i, (sz, n))| LayoutChild {
+                    show_from: show_from.get(i).copied().flatten(),
+                    size: size_to(*sz),
+                    node: to_layout(n),
+                })
                 .collect(),
         },
     }

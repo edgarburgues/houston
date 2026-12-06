@@ -33,13 +33,33 @@ pub struct Account {
 
 /// The claudeAiOauth block of .credentials.json Houston needs: the accessToken
 /// to probe usage, plus the refreshToken/expiry to renew it when it lapses.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+///
+/// `Debug` is written by hand: a derived one would print both tokens in clear
+/// the first time anybody formats an account's credential with `{:?}`.
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Credential {
     pub access_token: String,
     pub refresh_token: String,
     /// Unix milliseconds.
     pub expires_at: i64,
+}
+
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::oauth::Redacted;
+        f.debug_struct("Credential")
+            .field("access_token", &Redacted(&self.access_token))
+            .field("refresh_token", &Redacted(&self.refresh_token))
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// Drop a UTF-8 BOM. PowerShell 5's `-Encoding UTF8` writes one, and serde
+/// rejects it: an `accounts.json` edited that way read as "no accounts".
+fn strip_bom(b: &[u8]) -> &[u8] {
+    b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(b)
 }
 
 /// Where per-account Claude config dirs live. Override with
@@ -100,7 +120,7 @@ impl Account {
     /// (.claude.json → oauthAccount), or None if never logged in.
     pub fn email(&self) -> Option<String> {
         let p = self.resolve_config_dir()?.join(".claude.json");
-        let v: Value = serde_json::from_slice(&fs::read(p).ok()?).ok()?;
+        let v: Value = serde_json::from_slice(strip_bom(&fs::read(p).ok()?)).ok()?;
         let email = v.get("oauthAccount")?.get("emailAddress")?.as_str()?;
         if email.is_empty() {
             None
@@ -118,7 +138,7 @@ impl Account {
             oauth: Credential,
         }
         let p = self.credentials_path()?;
-        let f: File = serde_json::from_slice(&fs::read(p).ok()?).ok()?;
+        let f: File = serde_json::from_slice(strip_bom(&fs::read(p).ok()?)).ok()?;
         if f.oauth.access_token.is_empty() {
             None
         } else {
@@ -134,7 +154,7 @@ impl Account {
         let p = self
             .credentials_path()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no config dir"))?;
-        let mut top: Value = serde_json::from_slice(&fs::read(&p)?)?;
+        let mut top: Value = serde_json::from_slice(strip_bom(&fs::read(&p)?))?;
         let obj = top
             .as_object_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "credentials not an object"))?;
@@ -147,7 +167,23 @@ impl Account {
         oa.insert("accessToken".into(), Value::String(access.to_string()));
         oa.insert("refreshToken".into(), Value::String(refresh.to_string()));
         oa.insert("expiresAt".into(), Value::from(expires_at));
-        write_atomic(&p, serde_json::to_vec(&top)?.as_slice())
+        crate::atomic::write(&p, serde_json::to_vec(&top)?.as_slice())
+    }
+
+    /// `last_use` as unix seconds, whatever format wrote it: `@<secs>` (v2)
+    /// or RFC3339 (v1, and `added_at`'s format). Empty or unreadable is 0,
+    /// "never used", which sorts first for least-recently-used.
+    ///
+    /// The ranking used to compare the raw strings, and the formats do not
+    /// order against each other: every RFC3339 stamp sorts before every `@…`
+    /// one (`'2' < '@'`), so an account last touched by v1 was "least recently
+    /// used" forever, and `@999` would sort after `@1000`.
+    pub fn last_use_secs(&self) -> i64 {
+        let s = self.last_use.trim();
+        if let Some(n) = s.strip_prefix('@') {
+            return n.trim().parse().unwrap_or(0);
+        }
+        chrono::DateTime::parse_from_rfc3339(s).map(|t| t.timestamp()).unwrap_or(0)
     }
 
     /// The advisory lock that serializes refreshes of this account's
@@ -169,7 +205,7 @@ const REGISTRY_LOCK_WAIT: Duration = Duration::from_secs(3);
 /// The stored accounts (empty if none yet).
 pub fn load() -> io::Result<Vec<Account>> {
     match fs::read(registry_path()) {
-        Ok(b) => serde_json::from_slice(&b)
+        Ok(b) => serde_json::from_slice(strip_bom(&b))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e),
@@ -206,7 +242,7 @@ pub fn save(list: &[Account]) -> io::Result<()> {
     if let Some(dir) = p.parent() {
         fs::create_dir_all(dir)?;
     }
-    write_atomic(&p, serde_json::to_vec_pretty(list)?.as_slice())
+    crate::atomic::write(&p, serde_json::to_vec_pretty(list)?.as_slice())
 }
 
 fn lock_registry() -> io::Result<flock::Lock> {
@@ -268,21 +304,6 @@ pub fn touch_last_use(id: &str, now: &str) -> io::Result<()> {
         a.last_use = now.to_string();
     }
     save(&list)
-}
-
-/// Atomic write via uniquely-named same-dir temp + rename. The unique name
-/// matters as much as the rename: two processes writing the same fixed .tmp
-/// path can interleave and rename corrupted bytes into place.
-/// Atomic write for the files in this module — the account registry and
-/// `.credentials.json`.
-///
-/// This used to be its own implementation, and it was the one that got the
-/// permissions right: it created the temp WITH the destination's mode instead
-/// of chmod'ing it afterwards. That is now what `atomic::write` does for
-/// everybody, so this is a call rather than a copy — the point of folding them
-/// together being that the lesson was learned here and nowhere else.
-fn write_atomic(path: &std::path::Path, b: &[u8]) -> io::Result<()> {
-    crate::atomic::write(path, b)
 }
 
 #[cfg(test)]
@@ -378,6 +399,42 @@ mod tests {
         let c = a.credential().unwrap();
         assert_eq!(c.access_token, "new");
         assert_eq!(c.expires_at, 42);
+    }
+
+    #[test]
+    fn a_registry_saved_with_a_bom_still_loads() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("HOUSTON_HOME", tmp.path()) };
+        let mut b = vec![0xEF, 0xBB, 0xBF];
+        b.extend_from_slice(br#"[{"id":"work","label":"Work","addedAt":"2026-01-01T00:00:00Z"}]"#);
+        fs::write(registry_path(), b).unwrap();
+        let list = load();
+        unsafe { std::env::remove_var("HOUSTON_HOME") };
+        assert_eq!(list.unwrap()[0].id, "work");
+    }
+
+    #[test]
+    fn last_use_orders_across_both_formats() {
+        let at = |s: &str| Account { last_use: s.into(), ..Default::default() };
+        assert_eq!(at("@1796562029").last_use_secs(), 1_796_562_029);
+        assert_eq!(at("2026-05-29T18:15:32Z").last_use_secs(), 1_780_078_532);
+        assert_eq!(at("").last_use_secs(), 0);
+        assert_eq!(at("garbage").last_use_secs(), 0);
+        // v1's RFC3339 stamp from 2026-12 is MORE recent than a v2 stamp from
+        // 2026-05, though it sorts first as a string.
+        assert!(at("2026-12-01T00:00:00Z").last_use_secs() > at("@1780078532").last_use_secs());
+        assert!(at("@999").last_use_secs() < at("@1000").last_use_secs());
+    }
+
+    #[test]
+    fn debug_never_prints_a_token() {
+        // Built, not written as literals: scripts/push.sh refuses a tree with
+        // anything shaped like `token: "<value>"`, and it is right to.
+        let fake = |kind: &str| format!("sk-ant-{kind}-SECRET");
+        let c = Credential { access_token: fake("oat01"), refresh_token: fake("ort01"), expires_at: 1 };
+        let d = format!("{c:?}");
+        assert!(!d.contains("SECRET"), "{d}");
     }
 
     #[test]

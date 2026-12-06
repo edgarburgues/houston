@@ -1,7 +1,10 @@
 //! Houston 2.0 — entrypoint. Routes CLI verbs; with no verb, opens the TUI.
 
+mod args;
 mod cli;
 mod fleetcmd;
+#[cfg(feature = "agentic-os")]
+mod oscmd;
 mod provision;
 
 use std::time::Instant;
@@ -15,7 +18,62 @@ use std::time::Instant;
 #[cfg(test)]
 pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn main() -> anyhow::Result<()> {
+/// Every verb the CLI routes, in the order `houston help` groups them. An
+/// unknown verb is answered with this list instead of opening the TUI.
+/// `os` is listed only in a build with the `agentic-os` feature (see `verbs`).
+const VERBS: &[&str] = &[
+    "run", "live", "reset-terminal", "journal", "export", "scan", "accounts", "usage", "policy", "mcp",
+    "plugin", "hooks", "statusline", "segment", "doctor", "compat", "retention", "provision", "update", "keygen",
+    "sign", "verify", "help",
+];
+
+/// The verbs this build routes: `VERBS`, plus `os` after `scan` when the
+/// personal Agentic OS is compiled in.
+fn verbs() -> Vec<&'static str> {
+    let mut v = VERBS.to_vec();
+    if cfg!(feature = "agentic-os") {
+        let at = v.iter().position(|x| *x == "scan").map_or(v.len(), |i| i + 1);
+        v.insert(at, "os");
+    }
+    v
+}
+
+/// The help's section for the `os` verb: empty in a build without it, so the
+/// public help never mentions a command that is not there.
+const OS_HELP: &str = if cfg!(feature = "agentic-os") {
+    "background work (houston os help for the rest)
+  houston os [status]                background work: what runs, waits and ended
+  houston os work <what> [--cwd <folder>]   start work in the background (a chat does this for you)
+  houston os routine add <what> --schedule \"daily 09:00\"
+  houston os tick [--dry-run]        finish what ended, start what is ready, within the quota reserve
+
+"
+} else {
+    ""
+};
+
+/// Exit codes: 0 success; 1 error, or `doctor` found problems; 2 the command
+/// line was wrong; 100 `update --check` found a newer release.
+fn main() -> std::process::ExitCode {
+    use std::process::ExitCode;
+    match dispatch() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            if let Some(args::Exit(code)) = e.downcast_ref::<args::Exit>() {
+                return ExitCode::from(*code);
+            }
+            if let Some(u) = e.downcast_ref::<args::UsageError>() {
+                eprintln!("houston: {u}");
+                return ExitCode::from(args::USAGE);
+            }
+            // The same shape `fn main() -> anyhow::Result<()>` printed.
+            eprintln!("Error: {e:?}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn dispatch() -> anyhow::Result<()> {
     // Collect any binary a previous Windows self-update had to leave behind
     // (it was still locked then; by now it usually isn't).
     if let Ok(exe) = std::env::current_exe() {
@@ -23,7 +81,10 @@ fn main() -> anyhow::Result<()> {
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("scan") => cmd_scan(args.iter().any(|a| a == "--json")),
+        Some("scan") => {
+            let spec = args::Spec { usage: "houston scan [--json]", switches: &[&["--json"]], options: &[], positional: (0, 0) };
+            cmd_scan(args::parse(&args[1..], &spec)?.flag("--json"))
+        }
         Some("doctor") => cli::doctor(&args[1..]),
         Some("accounts") | Some("account") => cli::accounts_cmd(&args[1..]),
         Some("run") => cli::run(&args[1..]),
@@ -67,11 +128,13 @@ fn main() -> anyhow::Result<()> {
         Some("plugin") | Some("plugins") => fleetcmd::plugin(&args[1..]),
         Some("policy") => fleetcmd::policy(&args[1..]),
         Some("provision") => provision::cmd_provision(&args[1..]),
+        #[cfg(feature = "agentic-os")]
+        Some("os") => oscmd::os(&args[1..]),
         Some("--version") | Some("-v") => {
             println!("houston {} (v2 rewrite)", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Some("--help") | Some("-h") => {
+        Some("--help") | Some("-h") | Some("help") => {
             print_help();
             Ok(())
         }
@@ -86,7 +149,14 @@ fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
-        _ => {
+        // Anything else is a typo or a verb from another version. Opening the TUI
+        // for it ran first-run provisioning and an update check, then took the
+        // screen — the opposite of telling the user what went wrong.
+        Some(other) => Err(args::usage_error(format!(
+            "unknown command {other:?}\ncommands: {}\n`houston help` describes each one",
+            verbs().join(", ")
+        ))),
+        None => {
             // Opening the TUI: provision houston-basics on first run (existing
             // users get it silently; fresh installs are asked once).
             provision::ensure_provisioned();
@@ -115,6 +185,10 @@ usage:
   houston                            open the TUI (missions)
   houston run [-a <id>] [-- <args>]  launch claude on the best account
   houston --version
+  houston help                       this text; `houston <verb> --help` for one verb
+
+exit codes: 0 ok · 1 error, or doctor found problems · 2 bad command line ·
+            100 update --check found a newer release
 
 chats
   houston live [--json]              sessions running right now (pid, busy/idle, cwd)
@@ -124,7 +198,7 @@ chats
   houston export <id> [out.md]       render a transcript to Markdown
   houston scan [--json]              scan transcripts (diagnostics)
 
-accounts
+{os_help}accounts
   houston accounts [ls]              list accounts
   houston accounts add <label>       register + provision a new account
   houston accounts rm <id>           unregister (the config dir is kept)
@@ -149,14 +223,17 @@ maintenance
                                      audit store, accounts, config, plugins, links, hooks
   houston compat [--json]            what Houston assumes about Claude Code, and whether the
                                      installed claude has moved past the last check
-  houston retention [--keep <days> | --default]
-                                     how long transcripts survive; reports unless told to write
-  houston provision [--minimal]      (re)write the layout preset
+  houston retention [--keep <days> | --default] [--yes]
+                                     how long transcripts survive; reports unless told to write.
+                                     --yes is required when the change would delete history
+  houston provision [--basics | --minimal]
+                                     (re)write the layout preset (the old config is backed up)
   houston update [--check] [--yes]   check / install a newer release
   houston keygen [dir]               create the release-signing keypair
-  houston sign <file> --tag <release>        write <file>.minisig
+  houston sign <file> --tag <release> [--key <path>]   write <file>.minisig
   houston verify <file> [--tag <release>]    check it against the key",
-        env!("CARGO_PKG_VERSION")
+        env!("CARGO_PKG_VERSION"),
+        os_help = OS_HELP,
     );
 }
 
@@ -180,7 +257,9 @@ fn cmd_scan(json: bool) -> anyhow::Result<()> {
     );
     for m in missions.iter().take(8) {
         let when = m.last_time.map(|t| t.format("%m-%d %H:%M").to_string()).unwrap_or_else(|| "     ".into());
-        eprintln!("  {}  {:8}  {}", when, &m.id[..8.min(m.id.len())], m.title.chars().take(60).collect::<String>());
+        let id = houston_core::text::sanitize_line(&m.id);
+        let title = houston_core::text::sanitize_line(&m.title);
+        eprintln!("  {}  {:8}  {}", when, id.chars().take(8).collect::<String>(), title.chars().take(60).collect::<String>());
     }
     Ok(())
 }

@@ -41,6 +41,10 @@ use std::time::{Duration, Instant};
 /// settings sixty times a second.
 const REFRESH: Duration = Duration::from_secs(5);
 
+/// How long the history figure is reused. It walks every project of every
+/// account, and it answers a question about days, not seconds.
+const HISTORY_REFRESH: Duration = Duration::from_secs(120);
+
 /// Ten years. What "keep my history" means in a setting that only takes days.
 const KEEP_FOREVER_DAYS: i64 = 3650;
 
@@ -80,6 +84,14 @@ pub struct SettingsWidget {
     /// A config change staged during a keypress, handed to `World` on the way out
     /// of `on_key` (the only place a widget can reach it).
     pending_config: Option<ConfigRequest>,
+    /// A gather running on a background thread.
+    inflight: Option<std::sync::mpsc::Receiver<Snapshot>>,
+    /// Set when something was written while `inflight` ran: its answer may
+    /// predate the write, so another read follows it.
+    stale_inflight: bool,
+    /// The last history walk: (figure, retention days it was measured
+    /// against, when).
+    history: Option<(cs::History, i64, Instant)>,
 }
 
 impl SettingsWidget {
@@ -118,118 +130,79 @@ impl SettingsWidget {
         }
     }
 
+    /// Gather synchronously, on the calling thread. Tests use it; the pane itself
+    /// goes through `spawn_gather`.
+    #[cfg(test)]
     fn gather(&mut self, world: &World) {
+        let snap = collect(self.accounts(world), world.theme_preset, None);
+        self.apply(snap);
+    }
+
+    /// Start a gather on a background thread.
+    ///
+    /// It used to run in `post_render`, on the UI thread, every 5 s: the config,
+    /// every schema key of every account's settings file, the hooks, the data
+    /// links — and `claude_settings::history`, which walks every project of every
+    /// account. On a large history or a slow disk that is a visible stutter every
+    /// five seconds, on a screen the user is typing into. Decision: ALL of it
+    /// moves off the UI thread (the reads are cheap individually, but none of
+    /// them is the render's business), and the history walk — the only one whose
+    /// cost grows without bound — is additionally reused for `HISTORY_REFRESH`
+    /// instead of being repeated every 5 s. `r` forces both.
+    fn spawn_gather(&mut self, world: &World) {
         let accs = self.accounts(world);
-        // Houston's palette is a preset, not a stored string: report which of the
-        // two built-ins the config currently matches.
-        let cfg = houston_core::config::Config::load();
-        let preset = if cfg.theme.accent.bytes().all(|b| b.is_ascii_digit()) && !cfg.theme.accent.is_empty() {
-            "blue"
-        } else {
-            "mono"
-        };
-
-        let mut rows = Vec::new();
-        let mut scope_shown: Option<Scope> = None;
-        for entry in schema::ENTRIES {
-            if scope_shown != Some(entry.scope) {
-                rows.push(Row::Section(
-                    match entry.scope {
-                        Scope::Houston => "HOUSTON",
-                        Scope::Fleet => "EVERY ACCOUNT",
-                    }
-                    .into(),
-                ));
-                scope_shown = Some(entry.scope);
-            }
-            let (value, mixed) = match entry.scope {
-                Scope::Fleet => Self::fleet_value(&accs, entry.key),
-                Scope::Houston => (None, false),
-            };
-            // Actions describe their current state rather than a value.
-            let shown = match (&entry.kind, entry.owner) {
-                (Kind::Action(_), Owner::Hooks) => {
-                    let n = accs
-                        .iter()
-                        .filter(|a| {
-                            hooks::SPECS.iter().all(|s| hooks::state_of(a, s) == hooks::State::Ours)
-                        })
-                        .count();
-                    format!("{n}/{} accounts", accs.len())
-                }
-                (Kind::Action(_), Owner::ClaudeSettings) if entry.key == "statusLine" => {
-                    let bad = accs.iter().filter(|a| cs::statusline_state(a).needs_fix()).count();
-                    if bad == 0 { "installed everywhere".into() } else { format!("{bad} need it") }
-                }
-                (Kind::Action(_), Owner::ClaudeSettings) => {
-                    let r = cs::retention(&accs);
-                    // Whether the number is a DECISION or Claude's default is
-                    // what the toggle keys off, so the row has to say which:
-                    // "30 days" read identically either way.
-                    format!("{} days ({})", r.days, if r.explicit { "set" } else { "Claude's default" })
-                }
-                _ => Self::shown_value(entry, value.as_ref(), preset),
-            };
-            rows.push(Row::Setting { entry, shown, mixed });
-        }
-
-        rows.push(Row::Section("REPORTED ONLY".into()));
-        let specs = cfg.segment_specs();
-        rows.push(Row::Fact {
-            label: "segments".into(),
-            value: if specs.is_empty() {
-                "none configured".into()
-            } else {
-                specs
-                    .iter()
-                    .map(|s| match segments::read(s) {
-                        Some(t) => format!("{}={t:?}", s.name),
-                        None => format!("{}=(silent)", s.name),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            },
-            note: "houston segment set <name> <text>".into(),
-            warn: false,
+        let preset = world.theme_preset;
+        let history = self
+            .history
+            .as_ref()
+            .filter(|(_, _, at)| at.elapsed() < HISTORY_REFRESH)
+            .map(|(h, days, _)| (h.clone(), *days));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(collect(accs, preset, history));
         });
-        let drift: Vec<&str> = policy::KEYS.iter().map(|k| k.name).filter(|k| !policy::agrees(&accs, k)).collect();
-        rows.push(Row::Fact {
-            label: "policy".into(),
-            value: if drift.is_empty() {
-                format!("{} accounts agree on all {} keys", accs.len(), policy::KEYS.len())
-            } else {
-                format!("drifted: {}", drift.join(", "))
-            },
-            note: if drift.is_empty() { String::new() } else { "houston policy sync <key> --from <id>".into() },
-            warn: !drift.is_empty(),
-        });
-        let shared = houston_core::heal::shared_dir();
-        let mut drifted = 0usize;
-        for cd in accs.iter().filter_map(|a| a.resolve_config_dir()).filter(|cd| cd.is_dir()) {
-            for d in houston_core::heal::SHARE_DIRS {
-                if houston_core::heal::classify(&cd.join(d), &shared.join(d)) != houston_core::heal::LinkState::Ok {
-                    drifted += 1;
+        self.inflight = Some(rx);
+    }
+
+    /// Take a finished background gather, if there is one. Never blocks.
+    fn poll_gather(&mut self) {
+        let Some(rx) = &self.inflight else { return };
+        match rx.try_recv() {
+            Ok(snap) => {
+                self.inflight = None;
+                let stale = std::mem::take(&mut self.stale_inflight);
+                self.apply(snap);
+                if stale {
+                    // Something was written while this gather was running, so it
+                    // may predate the write: read again rather than show it as
+                    // current for the next five seconds.
+                    self.at = None;
                 }
             }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.inflight = None;
+                self.said = "could not read the settings (the reader stopped)".into();
+                self.at = Some(Instant::now());
+            }
         }
-        rows.push(Row::Fact {
-            label: "data links".into(),
-            value: if drifted == 0 { "all linked".into() } else { format!("{drifted} drifted") },
-            note: if drifted == 0 { String::new() } else { "houston doctor --fix".into() },
-            warn: drifted > 0,
-        });
-        let ret = cs::retention(&accs);
-        let hist = cs::history(ret.days);
-        rows.push(Row::Fact {
-            label: "history".into(),
-            value: format!("{} conversations, oldest {}d", hist.files, hist.oldest_days),
-            note: if hist.at_risk > 0 { format!("{} past the {}-day limit", hist.at_risk, ret.days) } else { String::new() },
-            warn: hist.at_risk > 0,
-        });
+    }
 
-        self.rows = rows;
+    fn apply(&mut self, snap: Snapshot) {
+        self.rows = snap.rows;
+        if snap.history_fresh || self.history.is_none() {
+            self.history = Some((snap.history.0, snap.history.1, Instant::now()));
+        }
         self.at = Some(Instant::now());
         self.clamp_cursor();
+    }
+
+    /// Ask for a re-read, so a row shows what is now on disk.
+    fn invalidate(&mut self) {
+        self.at = None;
+        if self.inflight.is_some() {
+            self.stale_inflight = true;
+        }
     }
 
     fn clamp_cursor(&mut self) {
@@ -285,7 +258,7 @@ impl SettingsWidget {
         } else {
             self.said = failed.join(" · ");
         }
-        self.at = None; // re-read, so the row shows what is now on disk
+        self.invalidate(); // re-read, so the row shows what is now on disk
     }
 
     fn act(&mut self, world: &World, entry: &'static schema::Entry) {
@@ -339,7 +312,7 @@ impl SettingsWidget {
                         "retention is already set to {} days; leaving it alone.                          `houston retention --keep <days>` changes it",
                         r.days
                     );
-                    self.at = None;
+                    self.invalidate();
                     return;
                 }
                 let target = if r.explicit { None } else { Some(KEEP_FOREVER_DAYS) };
@@ -361,7 +334,7 @@ impl SettingsWidget {
             }
             _ => self.said = format!("{} has no action", entry.key),
         }
-        self.at = None;
+        self.invalidate();
     }
 
     /// `enter`: cycle, toggle, run, or start typing.
@@ -370,18 +343,14 @@ impl SettingsWidget {
         match (&entry.kind, entry.scope) {
             (Kind::Action(_), _) => self.act(world, entry),
             (Kind::Choice(vals), Scope::Houston) => {
-                // Houston's palette: the presets, applied by App.
-                let cfg = houston_core::config::Config::load();
-                let now = if cfg.theme.accent.bytes().all(|b| b.is_ascii_digit()) && !cfg.theme.accent.is_empty() {
-                    "blue"
-                } else {
-                    "mono"
-                };
+                // Houston's palette: the presets, applied by App — and read
+                // from App's config, not from the file, which lags behind it.
+                let now = world.theme_preset;
                 let i = vals.iter().position(|v| *v == now).unwrap_or(0);
                 let next = vals[(i + 1) % vals.len()];
                 self.pending_config = Some(ConfigRequest::ThemePreset(next));
                 self.said = format!("Houston colour → {next}");
-                self.at = None;
+                self.invalidate();
             }
             (Kind::Choice(vals), Scope::Fleet) => {
                 let accs = self.accounts(world);
@@ -475,8 +444,129 @@ impl SettingsWidget {
             };
             format!("{key} back to {what} in {done} accounts")
         };
-        self.at = None;
+        self.invalidate();
     }
+}
+
+/// What one gather produced. Built off the UI thread, so it owns everything.
+struct Snapshot {
+    rows: Vec<Row>,
+    /// The history figure the rows were built from, and the retention period
+    /// it was measured against.
+    history: (cs::History, i64),
+    /// Whether `history` was walked now, rather than reused from the caller.
+    history_fresh: bool,
+}
+
+/// Read everything the pane shows. Pure with respect to the widget, so it can
+/// run on a thread. `history` is a recent walk to reuse — taken only if it was
+/// measured against the same retention period.
+fn collect(accs: Vec<Account>, preset: &'static str, history: Option<(cs::History, i64)>) -> Snapshot {
+    // Segments are config, but read-only and reported only: reading the file
+    // here (off the UI thread) is fine. The THEME is not read from disk — it
+    // comes from `App.cfg` through `preset`.
+    let cfg = houston_core::config::Config::load();
+    let mut rows = Vec::new();
+    let mut scope_shown: Option<Scope> = None;
+    for entry in schema::ENTRIES {
+        if scope_shown != Some(entry.scope) {
+            rows.push(Row::Section(
+                match entry.scope {
+                    Scope::Houston => "HOUSTON",
+                    Scope::Fleet => "EVERY ACCOUNT",
+                }
+                .into(),
+            ));
+            scope_shown = Some(entry.scope);
+        }
+        let (value, mixed) = match entry.scope {
+            Scope::Fleet => SettingsWidget::fleet_value(&accs, entry.key),
+            Scope::Houston => (None, false),
+        };
+        // Actions describe their current state rather than a value.
+        let shown = match (&entry.kind, entry.owner) {
+            (Kind::Action(_), Owner::Hooks) => {
+                let n = accs
+                    .iter()
+                    .filter(|a| {
+                        hooks::SPECS.iter().all(|s| hooks::state_of(a, s) == hooks::State::Ours)
+                    })
+                    .count();
+                format!("{n}/{} accounts", accs.len())
+            }
+            (Kind::Action(_), Owner::ClaudeSettings) if entry.key == "statusLine" => {
+                let bad = accs.iter().filter(|a| cs::statusline_state(a).needs_fix()).count();
+                if bad == 0 { "installed everywhere".into() } else { format!("{bad} need it") }
+            }
+            (Kind::Action(_), Owner::ClaudeSettings) => {
+                let r = cs::retention(&accs);
+                // Whether the number is a DECISION or Claude's default is
+                // what the toggle keys off, so the row has to say which:
+                // "30 days" read identically either way.
+                format!("{} days ({})", r.days, if r.explicit { "set" } else { "Claude's default" })
+            }
+            _ => SettingsWidget::shown_value(entry, value.as_ref(), preset),
+        };
+        rows.push(Row::Setting { entry, shown, mixed });
+    }
+
+    rows.push(Row::Section("REPORTED ONLY".into()));
+    let specs = cfg.segment_specs();
+    rows.push(Row::Fact {
+        label: "segments".into(),
+        value: if specs.is_empty() {
+            "none configured".into()
+        } else {
+            specs
+                .iter()
+                .map(|s| match segments::read(s) {
+                    Some(t) => format!("{}={t:?}", s.name),
+                    None => format!("{}=(silent)", s.name),
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        },
+        note: "houston segment set <name> <text>".into(),
+        warn: false,
+    });
+    let drift: Vec<&str> = policy::KEYS.iter().map(|k| k.name).filter(|k| !policy::agrees(&accs, k)).collect();
+    rows.push(Row::Fact {
+        label: "policy".into(),
+        value: if drift.is_empty() {
+            format!("{} accounts agree on all {} keys", accs.len(), policy::KEYS.len())
+        } else {
+            format!("drifted: {}", drift.join(", "))
+        },
+        note: if drift.is_empty() { String::new() } else { "houston policy sync <key> --from <id>".into() },
+        warn: !drift.is_empty(),
+    });
+    let shared = houston_core::heal::shared_dir();
+    let mut drifted = 0usize;
+    for cd in accs.iter().filter_map(|a| a.resolve_config_dir()).filter(|cd| cd.is_dir()) {
+        for d in houston_core::heal::SHARE_DIRS {
+            if houston_core::heal::classify(&cd.join(d), &shared.join(d)) != houston_core::heal::LinkState::Ok {
+                drifted += 1;
+            }
+        }
+    }
+    rows.push(Row::Fact {
+        label: "data links".into(),
+        value: if drifted == 0 { "all linked".into() } else { format!("{drifted} drifted") },
+        note: if drifted == 0 { String::new() } else { "houston doctor --fix".into() },
+        warn: drifted > 0,
+    });
+    let ret = cs::retention(&accs);
+    let (hist, history_fresh) = match history {
+        Some((h, days)) if days == ret.days => (h, false),
+        _ => (cs::history(ret.days), true),
+    };
+    rows.push(Row::Fact {
+        label: "history".into(),
+        value: format!("{} conversations, oldest {}d", hist.files, hist.oldest_days),
+        note: if hist.at_risk > 0 { format!("{} past the {}-day limit", hist.at_risk, ret.days) } else { String::new() },
+        warn: hist.at_risk > 0,
+    });
+    Snapshot { rows, history: (hist, ret.days), history_fresh }
 }
 
 /// One undoable change: the key, and what each account held before it.
@@ -639,7 +729,11 @@ impl Widget for SettingsWidget {
                 }
             }
             'u' => self.undo_last(world),
-            'r' => self.at = None,
+            'r' => {
+                // An explicit re-read redoes the history walk too.
+                self.history = None;
+                self.invalidate();
+            }
             ' ' => self.primary(world),
             _ => return false,
         }
@@ -700,10 +794,16 @@ impl Widget for SettingsWidget {
     }
 
     fn post_render(&mut self, area: Rect, world: &World, _focused: bool) {
-        if self.at.map(|t| t.elapsed() > REFRESH).unwrap_or(true) {
-            self.gather(world);
+        self.poll_gather();
+        if self.inflight.is_none() && self.at.map(|t| t.elapsed() > REFRESH).unwrap_or(true) {
+            self.spawn_gather(world);
         }
-        let h = (area.height as usize).saturating_sub(1);
+        // The rows `render` shows: the pane minus the reserved bottom lines —
+        // the key hints, plus `said` when there is one. Scrolling against one
+        // line fewer than that left the cursor on a row hidden under the
+        // message, the moment any action had something to say.
+        let reserved = if self.said.is_empty() { 1 } else { 2 };
+        let h = (area.height as usize).saturating_sub(reserved);
         if h > 0 {
             if self.cursor < self.offset {
                 self.offset = self.cursor;
@@ -1012,6 +1112,78 @@ mod tests {
         let mut world = world;
         w.on_key('d', &mut world);
         assert!(w.said.contains("nothing to unset"), "{}", w.said);
+    }
+
+    /// `gather()` ran in `post_render` — the UI thread — every 5 s, including
+    /// `claude_settings::history`, which walks every project. The render must
+    /// only start it and pick the answer up on a later frame.
+    #[test]
+    fn the_settings_are_gathered_off_the_render_thread() {
+        let world = crate::world::tests::test_world();
+        let mut w = SettingsWidget::default();
+        w.post_render(Rect::new(0, 0, 80, 30), &world, true);
+        assert!(w.inflight.is_some(), "post_render gathered on the render thread");
+        assert!(w.rows.is_empty());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while w.rows.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            w.post_render(Rect::new(0, 0, 80, 30), &world, true);
+        }
+        assert!(!w.rows.is_empty(), "the background gather never landed");
+        assert!(w.history.is_some(), "and its history walk is kept for reuse");
+        // A write while a gather is in flight asks for one more read after it.
+        w.spawn_gather(&world);
+        w.invalidate();
+        assert!(w.stale_inflight);
+    }
+
+    /// The theme row read `config-v2.json` from disk, so it disagreed with the
+    /// theme actually in use whenever the file lagged behind `App.cfg` (a save
+    /// that failed, or another instance's file).
+    #[test]
+    fn the_theme_row_reports_the_apps_theme_not_the_file() {
+        let mut world = crate::world::tests::test_world();
+        let theme_shown = |w: &SettingsWidget| {
+            w.rows
+                .iter()
+                .find_map(|r| match r {
+                    Row::Setting { entry, shown, .. } if entry.scope == Scope::Houston => Some(shown.clone()),
+                    _ => None,
+                })
+                .expect("a Houston row exists")
+        };
+        for preset in ["blue", "mono"] {
+            world.theme_preset = preset;
+            let mut w = SettingsWidget::default();
+            w.gather(&world);
+            assert_eq!(theme_shown(&w), preset);
+            // And the cycle starts from it: the next preset is the other one.
+            w.cursor = w.rows.iter().position(|r| matches!(r, Row::Setting { entry, .. } if entry.scope == Scope::Houston)).unwrap();
+            w.primary(&world);
+            let other = if preset == "blue" { "mono" } else { "blue" };
+            assert_eq!(w.pending_config, Some(ConfigRequest::ThemePreset(other)));
+        }
+    }
+
+    /// With a message showing, the pane reserves two lines instead of one, but
+    /// the scroll still assumed one — the selected row could sit hidden under
+    /// the message.
+    #[test]
+    fn the_cursor_stays_visible_while_a_message_is_shown() {
+        let (mut w, world) = gathered();
+        let area = Rect::new(0, 0, 80, 10);
+        w.said = "something happened".into();
+        let last = w.rows.len() - 1;
+        for target in [8, 9, 12, last] {
+            w.cursor = target.min(last);
+            w.clamp_cursor();
+            w.post_render(area, &world, true);
+            let backend = ratatui::backend::TestBackend::new(area.width, area.height);
+            let mut term = ratatui::Terminal::new(backend).unwrap();
+            term.draw(|f| w.render(area, f, &world, true)).unwrap();
+            let cells: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+            assert!(cells.contains('›'), "cursor row {} is hidden: offset {}", w.cursor, w.offset);
+        }
     }
 
     #[test]

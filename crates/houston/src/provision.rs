@@ -62,10 +62,30 @@ fn prompt_basics() -> bool {
 }
 
 /// `houston provision [--basics|--minimal]` — (re)write the config to a preset,
-/// so a user can opt in/out after the fact. Overwrites config-v2.json.
+/// so a user can opt in/out after the fact. Overwrites config-v2.json, after
+/// copying the current one aside: a preset replaces the whole layout, and the
+/// layout is hours of somebody's tweaking.
+///
+/// Flags are checked strictly. With `any()`, `--minimall` was ignored and the
+/// basics preset overwrote the config — the opposite of what was typed.
 pub fn cmd_provision(args: &[String]) -> anyhow::Result<()> {
-    let minimal = args.iter().any(|a| a == "--minimal");
+    let a = crate::args::parse(
+        args,
+        &crate::args::Spec {
+            usage: "houston provision [--basics | --minimal]",
+            switches: &[&["--basics"], &["--minimal"]],
+            options: &[],
+            positional: (0, 0),
+        },
+    )?;
+    let minimal = a.flag("--minimal");
+    if minimal && a.flag("--basics") {
+        return Err(crate::args::usage_error("--basics and --minimal ask for opposite things"));
+    }
     let cfg = if minimal { Config::default() } else { Config::basics() };
+    if let Some(bak) = backup_config()? {
+        println!("houston: previous config kept at {}", bak.display());
+    }
     cfg.save()?;
     println!(
         "houston: wrote {} preset to {}",
@@ -73,6 +93,33 @@ pub fn cmd_provision(args: &[String]) -> anyhow::Result<()> {
         houston_core::config::config_path().display()
     );
     Ok(())
+}
+
+/// Copy the current config-v2.json to `config-v2.json.bak-<unix secs>` and
+/// return where. Timestamped so a second provision never overwrites the backup
+/// of the first. `None` when there is no config to keep.
+fn backup_config() -> anyhow::Result<Option<std::path::PathBuf>> {
+    use anyhow::Context;
+    let path = houston_core::config::config_path();
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {} to back it up", path.display())),
+    };
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let name = format!("{}.bak-{secs}", path.file_name().unwrap_or_default().to_string_lossy());
+    let mut bak = path.with_file_name(&name);
+    // Two runs in the same second must not share a backup either.
+    let mut n = 1;
+    while bak.exists() {
+        bak = path.with_file_name(format!("{name}-{n}"));
+        n += 1;
+    }
+    houston_core::atomic::write(&bak, &bytes).with_context(|| format!("backing up the config to {}", bak.display()))?;
+    Ok(Some(bak))
 }
 
 #[cfg(test)]
@@ -113,6 +160,50 @@ mod tests {
         let json = serde_json::to_string(&Config::load()).unwrap();
         assert!(!json.contains("basics:quota"), "update path must not re-provision");
         unsafe { std::env::remove_var("HOUSTON_HOME") };
+    }
+
+    fn v(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// `provision` replaces the whole layout; the one the user had must survive
+    /// it, and a second run must not overwrite the first backup.
+    #[test]
+    fn provision_backs_up_the_config_before_applying_a_preset() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("HOUSTON_HOME", tmp.path()) };
+        let cfg = houston_core::config::config_path();
+        std::fs::write(&cfg, br#"{"hand":"tuned"}"#).unwrap();
+
+        cmd_provision(&v(&["--minimal"])).unwrap();
+        cmd_provision(&v(&["--basics"])).unwrap();
+
+        let mut baks: Vec<String> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("config-v2.json.bak-"))
+            .collect();
+        baks.sort();
+        unsafe { std::env::remove_var("HOUSTON_HOME") };
+        assert_eq!(baks.len(), 2, "one backup per run: {baks:?}");
+        let firsts: Vec<String> =
+            baks.iter().map(|n| std::fs::read_to_string(tmp.path().join(n)).unwrap_or_default()).collect();
+        assert!(firsts.iter().any(|c| c == r#"{"hand":"tuned"}"#), "the hand-tuned config survives: {firsts:?}");
+    }
+
+    /// `--minimall` used to be ignored and apply the basics preset.
+    #[test]
+    fn an_unknown_flag_writes_nothing() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("HOUSTON_HOME", tmp.path()) };
+        let err = cmd_provision(&v(&["--minimall"])).expect_err("a typo must not apply a preset");
+        let wrote = Config::exists();
+        unsafe { std::env::remove_var("HOUSTON_HOME") };
+        assert!(err.to_string().contains("--minimall"), "{err}");
+        assert!(!wrote, "no config may be written on a usage error");
     }
 
     #[test]

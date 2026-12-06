@@ -256,6 +256,34 @@ fn short_id(id: &str) -> String {
     id.chars().take(8).collect()
 }
 
+/// Lines above the first field: the chat's title and a blank.
+const FIRST_FIELD_LINE: usize = 2;
+
+/// The overlay's geometry: outer box, inner area, and how far the form is
+/// scrolled to keep the selected field in view. Shared by `render` and the
+/// mouse, so a click selects the field that is drawn under it.
+pub(crate) fn geo(body: Rect, o: &Options) -> (Rect, Rect, usize) {
+    let w = 76u16.min(body.width.saturating_sub(6)).max(24);
+    // Title, blank, the fields, blank, preview, blank, key hints.
+    let lines = FIRST_FIELD_LINE + FIELDS.len() + 4;
+    let h = (lines as u16 + 2).min(body.height.saturating_sub(2));
+    let outer = crate::shell::modal_area(body, w, h, false);
+    let inner = crate::shell::modal_inner(outer);
+    let selected_line = o.row + FIRST_FIELD_LINE;
+    let scroll = selected_line.saturating_add(1).saturating_sub(inner.height as usize);
+    (outer, inner, scroll)
+}
+
+/// The field drawn on screen row `y`, if any.
+pub(crate) fn field_at(body: Rect, o: &Options, y: u16) -> Option<usize> {
+    let (_, inner, scroll) = geo(body, o);
+    if y < inner.y || y >= inner.bottom() {
+        return None;
+    }
+    let line = (y - inner.y) as usize + scroll;
+    line.checked_sub(FIRST_FIELD_LINE).filter(|i| *i < FIELDS.len())
+}
+
 pub fn render(frame: &mut Frame, body: Rect, world: &World, o: &Options) {
     let p = &world.palette;
     // Width first: the title and the preview are clipped to the box that will
@@ -324,8 +352,8 @@ pub fn render(frame: &mut Frame, body: Rect, world: &World, o: &Options) {
     } else { " How this chat opens ".into() };
     let inner = draw_modal(frame, body, w, h, false, p.accent, &title);
     // Follow the selected field when the terminal cannot show the whole form.
-    let selected_line = o.row + 2;
-    let scroll = selected_line.saturating_add(1).saturating_sub(inner.height as usize);
+    let (_, geo_inner, scroll) = geo(body, o);
+    debug_assert_eq!(inner, geo_inner, "options::geo disagrees with what is drawn");
     frame.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), inner);
 }
 

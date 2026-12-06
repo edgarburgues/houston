@@ -6,6 +6,7 @@
 
 use crate::command::{self, Command};
 use crate::App;
+use ratatui::crossterm::event::KeyCode;
 use houston_core::text::{clip, width};
 use ratatui::{
     layout::Rect,
@@ -31,7 +32,7 @@ pub(crate) fn draw_modal(
     accent: Color,
     title: &str,
 ) -> Rect {
-    let area = centered(body, if body.width < 80 { body.width } else { w }, if body.height < 18 { body.height } else { h }, top);
+    let area = modal_area(body, w, h, top);
     // Relief margin: clear a ring around the box (2 cols, 1 row), so nearby
     // letters vanish and the panel looks lifted off the page.
     let (mx, my) = (2u16, 1u16);
@@ -55,6 +56,18 @@ pub(crate) fn draw_modal(
     inner
 }
 
+/// Where `draw_modal` puts a (w, h) box in `body`: the outer box, border
+/// included. Mouse hit-testing calls this too, so a click lands on exactly what
+/// was drawn — the renderer and the mouse cannot disagree about a modal.
+pub(crate) fn modal_area(body: Rect, w: u16, h: u16, top: bool) -> Rect {
+    centered(body, if body.width < 80 { body.width } else { w }, if body.height < 18 { body.height } else { h }, top)
+}
+
+/// The content area inside a modal box (border and horizontal padding off).
+pub(crate) fn modal_inner(area: Rect) -> Rect {
+    Block::bordered().padding(Padding::horizontal(1)).inner(area)
+}
+
 fn centered(area: Rect, w: u16, h: u16, top_bias: bool) -> Rect {
     let w = w.min(area.width);
     let h = h.min(area.height);
@@ -68,8 +81,10 @@ fn centered(area: Rect, w: u16, h: u16, top_bias: bool) -> Rect {
 }
 
 /// The candidate list for the palette, filtered+ranked by the current query.
+/// Opened by a right click, the palette is that pane's context menu and lists
+/// only what can be done there.
 pub fn palette_matches(app: &App) -> Vec<Command> {
-    let reg = app.registry();
+    let reg = if app.pal_context { app.context_commands() } else { app.registry() };
     let q = app.pal_input.trim();
     if q.is_empty() {
         return reg;
@@ -85,44 +100,113 @@ pub fn palette_matches(app: &App) -> Vec<Command> {
     scored.into_iter().map(|(_, c)| c).collect()
 }
 
-/// Lines of the help overlay body (for the renderer and the scroll clamp).
-fn help_lines(app: &App) -> Vec<Line<'static>> {
+/// Lines of the help overlay body, each with the command it shows (`None` for
+/// headings and blanks) — the renderer draws the lines, the mouse runs the
+/// command of the line clicked, and the scroll clamp counts them.
+fn help_rows(app: &App) -> Vec<(Line<'static>, Option<Command>)> {
     let p = &app.world.palette;
     let reg = app.registry();
-    let mut lines: Vec<Line> = Vec::new();
+    let mut out: Vec<(Line, Option<Command>)> = Vec::new();
     for (title, is_widget, rows) in command::sections(&reg) {
         let hstyle = if is_widget {
             Style::new().fg(p.accent).add_modifier(Modifier::BOLD).add_modifier(Modifier::DIM)
         } else {
             Style::new().fg(p.accent).add_modifier(Modifier::BOLD)
         };
-        lines.push(Line::styled(title, hstyle));
+        out.push((Line::styled(title, hstyle), None));
         let lw = rows.iter().map(|c| width(&c.label)).max().unwrap_or(0);
         for c in rows {
             let pad = " ".repeat(lw - width(&c.label));
-            lines.push(Line::from(vec![
+            let line = Line::from(vec![
                 Span::raw(" "),
-                Span::styled(c.label, Style::new().fg(p.accent)),
+                Span::styled(c.label.clone(), Style::new().fg(p.accent)),
                 Span::raw(format!("{pad}  ")),
-                Span::styled(c.title, Style::new().fg(p.fg)),
-            ]));
+                Span::styled(c.title.clone(), Style::new().fg(p.fg)),
+            ]);
+            out.push((line, Some(c)));
         }
-        lines.push(Line::raw(""));
+        out.push((Line::raw(""), None));
     }
-    lines
+    out
 }
 
 pub fn help_line_count(app: &App) -> usize {
-    help_lines(app).len()
+    help_rows(app).len()
+}
+
+/// The command on help line `i` (counted from the top of the list, not of the
+/// box), if that line shows one.
+pub(crate) fn help_command_at(app: &App, i: usize) -> Option<Command> {
+    help_rows(app).into_iter().nth(i).and_then(|(_, c)| c)
+}
+
+/// The help box, outer and inner. Shared by the renderer and the mouse.
+pub(crate) fn help_geo(app: &App, body: Rect) -> (Rect, Rect) {
+    let n = help_line_count(app) as u16;
+    let w = 64u16.min(body.width.saturating_sub(6)).max(20);
+    let h = (n + 2).min(body.height.saturating_sub(2));
+    let outer = modal_area(body, w, h, false);
+    (outer, modal_inner(outer))
 }
 
 pub fn render_help(frame: &mut Frame, body: Rect, app: &App) {
     let p = &app.world.palette;
-    let lines = help_lines(app);
+    let lines: Vec<Line> = help_rows(app).into_iter().map(|(l, _)| l).collect();
     let w = 64u16.min(body.width.saturating_sub(6)).max(20);
     let h = ((lines.len() as u16) + 2).min(body.height.saturating_sub(2));
-    let inner = draw_modal(frame, body, w, h, false, p.accent, " Help — press a key to run it, esc closes ");
+    let inner = draw_modal(frame, body, w, h, false, p.accent, " Help — press a key or click a line · esc closes ");
+    debug_assert_eq!(inner, help_geo(app, body).1, "help_geo disagrees with what is drawn");
     frame.render_widget(Paragraph::new(lines).scroll((app.help_scroll, 0)), inner);
+}
+
+/// The compact form's first line: its three choices, in order, each with the
+/// key it stands for. Used to draw the line and to find which choice a click
+/// is on, so the two cannot drift.
+const CONFLICT_SHORT: [(&str, KeyCode); 3] =
+    [("f:copy", KeyCode::Char('f')), ("Enter:attach", KeyCode::Enter), ("Esc:cancel", KeyCode::Esc)];
+
+/// Whether the conflict prompt draws its compact form in `body`.
+fn conflict_is_short(body: Rect) -> bool {
+    body.width < 60 || body.height < 12
+}
+
+/// The conflict prompt's outer box and its clickable choices: each a one-row
+/// area and the key it stands for (`f` copy, Enter attach, Esc cancel, `L`
+/// recheck). Shared by the renderer and the mouse.
+pub(crate) fn conflict_geo(app: &App, body: Rect) -> (Rect, Vec<(Rect, KeyCode)>) {
+    let Some((name, ..)) = app.conflict_view() else { return (Rect::default(), Vec::new()) };
+    if conflict_is_short(body) {
+        let outer = modal_area(body, body.width, body.height, false);
+        let inner = modal_inner(outer);
+        let mut targets = Vec::new();
+        let mut x = inner.x;
+        for (text, key) in CONFLICT_SHORT {
+            let w = (width(text) as u16).min(inner.right().saturating_sub(x));
+            targets.push((Rect::new(x, inner.y, w, 1.min(inner.height)), key));
+            x = x.saturating_add(w + 1);
+        }
+        if inner.height > 3 {
+            targets.push((Rect::new(inner.x, inner.y + 3, inner.width, 1), KeyCode::Char('L')));
+        }
+        return (outer, targets);
+    }
+    // Rows of the full form, as `render_conflict` lays them out: the headline,
+    // the session name if there is one, a blank, the three choices, a blank, the
+    // "seen … · L rechecks" line.
+    let named = usize::from(!name.is_empty());
+    let lines = 7 + named;
+    let w = 68u16.min(body.width.saturating_sub(6)).max(24);
+    let h = (lines as u16 + 2).min(body.height.saturating_sub(2));
+    let outer = modal_area(body, w, h, false);
+    let inner = modal_inner(outer);
+    let first = 2 + named as u16;
+    let rows = [(first, KeyCode::Char('f')), (first + 1, KeyCode::Enter), (first + 2, KeyCode::Esc), (first + 4, KeyCode::Char('L'))];
+    let targets = rows
+        .into_iter()
+        .filter(|(dy, _)| *dy < inner.height)
+        .map(|(dy, key)| (Rect::new(inner.x, inner.y + dy, inner.width, 1), key))
+        .collect();
+    (outer, targets)
 }
 
 /// The "already open elsewhere" prompt. Says what it knows AND how old that
@@ -133,9 +217,10 @@ pub fn render_conflict(frame: &mut Frame, body: Rect, app: &App) {
     let Some(c) = app.conflict_view() else { return };
     let p = &app.world.palette;
     let (name, pid, status, age) = c;
-    if body.width < 60 || body.height < 12 {
+    if conflict_is_short(body) {
         let inner = draw_modal(frame, body, body.width, body.height, false, p.accent, " Already open ");
-        let lines = vec![Line::raw("f:copy Enter:attach Esc:cancel"),
+        let short = CONFLICT_SHORT.iter().map(|(t, _)| *t).collect::<Vec<_>>().join(" ");
+        let lines = vec![Line::raw(short),
             Line::raw("Attach shares a live transcript"),
             Line::raw(clip(&name, inner.width as usize)),
             Line::raw(format!("seen {age}s ago; L:recheck"))];
@@ -186,7 +271,34 @@ pub fn render_conflict(frame: &mut Frame, body: Rect, app: &App) {
     let w = 68u16.min(body.width.saturating_sub(6)).max(24);
     let h = (lines.len() as u16 + 2).min(body.height.saturating_sub(2));
     let inner = draw_modal(frame, body, w, h, false, p.accent, " Already open ");
+    debug_assert_eq!(inner, modal_inner(conflict_geo(app, body).0), "conflict_geo disagrees with what is drawn");
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// The palette's geometry: the outer box, and which matches are shown — the
+/// first visible index and how many, the first one on the row
+/// `inner.y + PALETTE_FIRST_ROW`. Shared by the renderer and the mouse.
+pub(crate) struct PaletteGeo {
+    pub outer: Rect,
+    pub inner: Rect,
+    pub start: usize,
+    pub shown: usize,
+}
+
+/// Rows above the first match: the input line and a blank one.
+pub(crate) const PALETTE_FIRST_ROW: u16 = 2;
+
+pub(crate) fn palette_geo(app: &App, body: Rect, matches: usize) -> PaletteGeo {
+    let sel = app.pal_sel.min(matches.saturating_sub(1));
+    let w = 66u16.min(body.width.saturating_sub(6)).max(24);
+    let max_rows = 12usize.min(body.height.saturating_sub(7) as usize).max(1);
+    let start = if sel >= max_rows { sel + 1 - max_rows } else { 0 };
+    let shown = matches.saturating_sub(start).min(max_rows);
+    // Input + blank + the rows (or the one "no matching" line), plus the border.
+    let lines = PALETTE_FIRST_ROW as usize + shown.max(1);
+    let h = (lines as u16 + 2).min(body.height.saturating_sub(2));
+    let outer = modal_area(body, w, h, true);
+    PaletteGeo { outer, inner: modal_inner(outer), start, shown }
 }
 
 pub fn render_palette(frame: &mut Frame, body: Rect, app: &App) {
@@ -195,9 +307,8 @@ pub fn render_palette(frame: &mut Frame, body: Rect, app: &App) {
     let sel = app.pal_sel.min(matches.len().saturating_sub(1));
     let w = 66u16.min(body.width.saturating_sub(6)).max(24);
     let content_w = (if body.width < 80 { body.width } else { w }).saturating_sub(4) as usize;
-
-    let max_rows = 12usize.min(body.height.saturating_sub(7) as usize).max(1);
-    let start = if sel >= max_rows { sel + 1 - max_rows } else { 0 };
+    let geo = palette_geo(app, body, matches.len());
+    let (start, max_rows) = (geo.start, geo.shown.max(1));
 
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::from(vec![
@@ -229,7 +340,13 @@ pub fn render_palette(frame: &mut Frame, body: Rect, app: &App) {
     }
 
     let h = (lines.len() as u16 + 2).min(body.height.saturating_sub(2));
-    let inner = draw_modal(frame, body, w, h, true, p.accent, " Palette — enter runs · esc closes ");
+    let title = if app.pal_context {
+        " Actions — click or enter runs · esc closes "
+    } else {
+        " Palette — enter or click runs · esc closes "
+    };
+    let inner = draw_modal(frame, body, w, h, true, p.accent, title);
+    debug_assert_eq!(inner, geo.inner, "palette_geo disagrees with what is drawn");
     frame.render_widget(Paragraph::new(lines), inner);
 }
 

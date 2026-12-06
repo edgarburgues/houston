@@ -51,9 +51,19 @@ pub fn mission(m: &Mission, out_path: &Path) -> std::io::Result<PathBuf> {
     writeln!(w, "- **Messages**: {} · **Tool calls**: {}\n\n---\n", m.message_count(), m.tool_calls())?;
 
     // 1 MiB buffer: transcript lines can be very long (whole file contents).
-    let reader = std::io::BufReader::with_capacity(1 << 20, file);
-    for line in reader.lines() {
-        let Ok(line) = line else { break }; // a malformed tail ends the export, never fails it
+    // Lines are read as BYTES: `lines()` fails on the first invalid UTF-8 and
+    // the old `break` there silently truncated the export at that point. One
+    // bad line (a write cut inside a multibyte character) now costs that line.
+    let mut reader = std::io::BufReader::with_capacity(1 << 20, file);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break, // an unreadable tail ends the export, never fails it
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else { continue };
         let line = line.trim();
         if !line.is_empty() {
             write_turn(&mut w, line)?;
@@ -102,18 +112,46 @@ fn restrict_to_owner_windows(path: &Path) {
         .status();
 }
 
-/// Create the exports directory owner-only, so a transcript is never briefly
-/// world-readable via a permissive parent.
+/// Make sure `dir` exists, and make owner-only ONLY the directories this call
+/// creates, so a transcript is never briefly world-readable via a permissive
+/// parent Houston made.
+///
+/// A directory that already existed is the user's, and its ACL is not ours to
+/// change. This used to restrict `dir` unconditionally — and `dir` is whatever
+/// the user named: `houston export <id> ~/Desktop/a.md` stripped the Desktop's
+/// inherited SYSTEM/Administrators entries (`icacls /inheritance:r`), and
+/// Windows propagates that to everything under it. The exported FILE is still
+/// made owner-only by `create_private`, which is what protects its contents.
 pub fn ensure_export_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    for d in create_dirs(dir)? {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700));
+        }
+        #[cfg(windows)]
+        restrict_to_owner_windows(&d);
+        #[cfg(not(any(unix, windows)))]
+        let _ = d;
     }
-    #[cfg(windows)]
-    restrict_to_owner_windows(dir);
     Ok(())
+}
+
+/// `create_dir_all`, returning the directories that did not exist before
+/// (outermost first) — the only ones whose permissions are Houston's to set.
+fn create_dirs(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut missing = Vec::new();
+    let mut cur = Some(dir);
+    while let Some(d) = cur {
+        if d.as_os_str().is_empty() || d.exists() {
+            break;
+        }
+        missing.push(d.to_path_buf());
+        cur = d.parent();
+    }
+    missing.reverse();
+    std::fs::create_dir_all(dir)?;
+    Ok(missing)
 }
 
 /// The one-line warning a caller should show after exporting. Transcripts
@@ -234,6 +272,62 @@ mod tests {
         assert!(!md.contains("command-output"), "meta turns excluded");
         assert!(!md.contains("tool_use"), "tool blocks excluded");
         assert_eq!(md.matches("### 🤖 Claude").count(), 1, "empty turn skipped");
+    }
+
+    fn mission_at(src: &Path) -> Mission {
+        Mission { id: "abcd1234".into(), path: src.to_string_lossy().into_owned(), ..Default::default() }
+    }
+
+    /// A line cut inside a multibyte character costs that line, not the rest
+    /// of the export: `lines()` + `break` used to truncate everything after it.
+    #[test]
+    fn invalid_utf8_mid_file_skips_the_line_and_keeps_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("t.jsonl");
+        let mut raw = br#"{"type":"user","message":{"content":"antes"}}"#.to_vec();
+        raw.push(b'\n');
+        raw.extend_from_slice(b"{\"type\":\"user\",\"message\":{\"content\":\"roto \xC3\"}}\n");
+        raw.extend_from_slice(br#"{"type":"assistant","message":{"content":"despues"}}"#);
+        std::fs::write(&src, raw).unwrap();
+        let out = dir.path().join("out.md");
+        mission(&mission_at(&src), &out).unwrap();
+        let md = std::fs::read_to_string(&out).unwrap();
+        assert!(md.contains("antes"));
+        assert!(md.contains("despues"), "everything after the bad line was lost:\n{md}");
+        assert!(!md.contains("roto"));
+    }
+
+    #[test]
+    fn only_directories_the_export_creates_are_reported_as_ours() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(create_dirs(dir.path()).unwrap().is_empty(), "an existing dir is not ours");
+        let deep = dir.path().join("a").join("b");
+        assert_eq!(create_dirs(&deep).unwrap(), vec![dir.path().join("a"), deep.clone()]);
+        assert!(deep.is_dir());
+    }
+
+    /// B9: exporting into a folder the user chose must not touch its ACL.
+    #[cfg(windows)]
+    #[test]
+    fn exporting_into_an_existing_folder_leaves_its_acl_alone() {
+        let acl = |p: &Path| {
+            let out = std::process::Command::new("icacls").arg(p).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("t.jsonl");
+        std::fs::write(&src, r#"{"type":"user","message":{"content":"hola"}}"#).unwrap();
+        let users = dir.path().join("Desktop");
+        std::fs::create_dir_all(&users).unwrap();
+        assert!(acl(&users).contains("(I)"), "precondition: the folder inherits: {}", acl(&users));
+
+        mission(&mission_at(&src), &users.join("a.md")).unwrap();
+        assert!(acl(&users).contains("(I)"), "the user's folder lost its inherited ACL: {}", acl(&users));
+
+        // A folder the export itself creates IS made owner-only.
+        let made = users.join("houston-made");
+        mission(&mission_at(&src), &made.join("a.md")).unwrap();
+        assert!(!acl(&made).contains("(I)"), "a folder Houston created stays owner-only: {}", acl(&made));
     }
 
     #[test]

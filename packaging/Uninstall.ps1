@@ -19,10 +19,37 @@
 [CmdletBinding()]
 param(
   [string]$BinDir,
-  [switch]$PurgeData
+  [switch]$PurgeData,
+  # Test seams, as in Install.ps1: the profile to clean and the HKCU subkey
+  # holding the user environment. Defaults are the real ones.
+  [string]$ProfilePath,
+  [string]$UserEnvKey = 'Environment'
 )
 
 $ErrorActionPreference = 'Stop'
+
+# Read and write the user PATH as stored (REG_EXPAND_SZ with %VARS% intact).
+# [Environment]::GetEnvironmentVariable expands it, so writing that back
+# froze every %USERPROFILE% entry into a literal path. See Install.ps1.
+function Get-UserPathRaw([string]$SubKey) {
+  $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($SubKey, $false)
+  if (-not $key) { return @{ Value = $null; Kind = [Microsoft.Win32.RegistryValueKind]::ExpandString } }
+  try {
+    $value = $key.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    $kind = if ($null -ne $value) { $key.GetValueKind('Path') } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }
+    @{ Value = $value; Kind = $kind }
+  } finally { $key.Dispose() }
+}
+
+function Set-UserPathRaw([string]$SubKey, [string]$Value, $Kind) {
+  $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($SubKey)
+  try { $key.SetValue('Path', $Value, $Kind) } finally { $key.Dispose() }
+  if ($SubKey -eq 'Environment') {
+    # Broadcast WM_SETTINGCHANGE: clearing a variable that does not exist does
+    # nothing else.
+    [Environment]::SetEnvironmentVariable('HOUSTON_INSTALL_BROADCAST', $null, 'User')
+  }
+}
 function Info($m){ Write-Host $m -ForegroundColor Cyan }
 function Ok($m){ Write-Host "  ✓ $m" -ForegroundColor Green }
 function Warn($m){ Write-Host "  ! $m" -ForegroundColor Yellow }
@@ -39,7 +66,7 @@ if (Test-Path $binDst) { Remove-Item $binDst -Force; Ok "binary removed ($binDst
 else { Note "binary not found ($binDst)" }
 
 # --- 2. profile blocks (PATH + claude alias) --------------------------------
-$prof = $PROFILE.CurrentUserAllHosts
+$prof = if ($ProfilePath) { $ProfilePath } else { $PROFILE.CurrentUserAllHosts }
 if (Test-Path $prof) {
   $text = Get-Content $prof -Raw
   $orig = $text
@@ -53,15 +80,21 @@ if (Test-Path $prof) {
 
 # --- 3. user PATH on Windows -------------------------------------------------
 if ($IsWindows) {
-  $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-  if ($userPath) {
-    $parts = $userPath -split ';' | Where-Object { $_ -and $_ -ne $BinDir }
+  $userPath = Get-UserPathRaw $UserEnvKey
+  if ($userPath.Value) {
+    $want = $BinDir.TrimEnd('\', '/')
+    # Drop the entry whether it was written literally or as %VAR%\...; every
+    # other entry is kept exactly as stored.
+    $parts = @($userPath.Value -split ';' | Where-Object {
+      $_ -and $_.TrimEnd('\', '/') -ne $want -and
+        [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\', '/') -ne $want
+    })
     $new = $parts -join ';'
-    if ($new -ne $userPath.TrimEnd(';')) {
-      [Environment]::SetEnvironmentVariable('Path', $new, 'User')
+    if ($new -ne $userPath.Value.TrimEnd(';')) {
+      Set-UserPathRaw $UserEnvKey $new $userPath.Kind
       Ok "user PATH (Windows) cleaned"
     } else { Note "user PATH did not contain $BinDir" }
-  }
+  } else { Note "no user PATH to clean" }
 }
 
 # --- 4. data (optional) -------------------------------------------------------

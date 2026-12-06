@@ -22,7 +22,12 @@ param(
   [string]$BinDir,
   [switch]$NoProfileEdit,
   [string]$Version = 'latest',          # release tag to download (or 'latest')
-  [string]$Repo    = 'edgarburgues/houston'
+  [string]$Repo    = 'edgarburgues/houston',
+  # Test seams: the profile to edit and the HKCU subkey holding the user
+  # environment. Defaults are the real ones; Test-Scripts.ps1 points them at a
+  # scratch file and a scratch key so the real PATH is never touched.
+  [string]$ProfilePath,
+  [string]$UserEnvKey = 'Environment'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -32,6 +37,68 @@ $repoRoot = Split-Path -Parent $pkg   # repo layout: packaging/ -> root (zip: sa
 function Info($m){ Write-Host $m -ForegroundColor Cyan }
 function Ok($m){ Write-Host "  ✓ $m" -ForegroundColor Green }
 function Warn($m){ Write-Host "  ! $m" -ForegroundColor Yellow }
+
+# Put $Source at $Destination even when the destination is a RUNNING houston.exe.
+# Windows refuses to overwrite an executing file but allows renaming it, so the
+# old one is moved aside (the running process keeps executing from it) and the
+# next `houston` start sweeps it up (update::cleanup_stale). Killing the running
+# Houston instead leaves its console in raw mode and orphans its claude; this is
+# the same move install-local.ps1 and `houston update` make.
+function Install-Binary([string]$Source, [string]$Destination) {
+  try {
+    Copy-Item -LiteralPath $Source -Destination $Destination -Force -ErrorAction Stop
+    return
+  } catch {
+    if (-not (Test-Path -LiteralPath $Destination)) { throw }
+  }
+  $aside = "$Destination.old-$([guid]::NewGuid().ToString('N'))"
+  Move-Item -LiteralPath $Destination -Destination $aside -Force
+  try { Copy-Item -LiteralPath $Source -Destination $Destination -Force -ErrorAction Stop }
+  catch {
+    Move-Item -LiteralPath $aside -Destination $Destination -Force
+    throw
+  }
+  Warn "a running houston kept the old binary; it was parked at $(Split-Path $aside -Leaf)"
+}
+
+# The user PATH as stored, NOT expanded. [Environment]::GetEnvironmentVariable
+# returns it expanded, and writing that back turned every %USERPROFILE%-style
+# entry into a literal path, permanently. Read through the registry with
+# DoNotExpandEnvironmentNames, and write back with the value's own kind so a
+# REG_EXPAND_SZ stays one. Returns @{ Value; Kind } ($null value when unset).
+function Get-UserPathRaw([string]$SubKey) {
+  $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($SubKey, $false)
+  if (-not $key) { return @{ Value = $null; Kind = [Microsoft.Win32.RegistryValueKind]::ExpandString } }
+  try {
+    $value = $key.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    $kind = if ($null -ne $value) { $key.GetValueKind('Path') } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }
+    @{ Value = $value; Kind = $kind }
+  } finally { $key.Dispose() }
+}
+
+function Set-UserPathRaw([string]$SubKey, [string]$Value, $Kind) {
+  $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($SubKey)
+  try { $key.SetValue('Path', $Value, $Kind) } finally { $key.Dispose() }
+  if ($SubKey -eq 'Environment') {
+    # Tell running programs (Explorer, new terminals) the environment changed.
+    # Clearing a variable that does not exist is a no-op whose only effect is
+    # that broadcast (WM_SETTINGCHANGE "Environment").
+    [Environment]::SetEnvironmentVariable('HOUSTON_INSTALL_BROADCAST', $null, 'User')
+  }
+}
+
+# Whether a PATH list already holds $Dir, comparing entries both as written and
+# expanded (an entry may be %USERPROFILE%\.local\bin).
+function Test-PathHas([string]$List, [string]$Dir) {
+  $want = $Dir.TrimEnd('\', '/')
+  foreach ($entry in ($List -split ';')) {
+    if (-not $entry) { continue }
+    foreach ($form in @($entry, [Environment]::ExpandEnvironmentVariables($entry))) {
+      if ($form.TrimEnd('\', '/') -eq $want) { return $true }
+    }
+  }
+  $false
+}
 
 if (-not $BinDir) { $BinDir = Join-Path $HOME '.local/bin' }
 $storeDir = $(if ($env:HOUSTON_HOME) { $env:HOUSTON_HOME } else { Join-Path $HOME '.claude/houston' })   # matches houston_core::paths::store_dir
@@ -61,7 +128,7 @@ $prebuilt = Join-Path $pkg "bin/$plat/$exe"
 
 if (Test-Path $prebuilt) {
   # (a) local binary (zip)
-  Copy-Item $prebuilt $binDst -Force
+  Install-Binary $prebuilt $binDst
   if (-not $IsWindows) { chmod +x $binDst }
   Ok "houston ($plat) -> $binDst (local)"
 } else {
@@ -104,7 +171,7 @@ if (Test-Path $prebuilt) {
     if ($actual -ine $expected) {
       throw "checksum MISMATCH for ${asset}: expected $expected, got $actual"
     }
-    Copy-Item $tmp $binDst -Force
+    Install-Binary $tmp $binDst
     if (-not $IsWindows) { chmod +x $binDst }
     Ok "houston ($plat) -> $binDst (release $tag, signature and SHA-256 verified)"
     $downloaded = $true
@@ -125,7 +192,7 @@ if (Test-Path $prebuilt) {
       try {
         & cargo build --locked --release -p houston
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
-        Copy-Item (Join-Path $repoRoot "target/release/$exe") $binDst -Force
+        Install-Binary (Join-Path $repoRoot "target/release/$exe") $binDst
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path $binDst)) { throw "cargo build failed" }
         Ok "built -> $binDst"
       } finally { Pop-Location }
@@ -143,15 +210,19 @@ Ok $storeDir
 # --- 3. PATH + alias claude -----------------------------------------------
 if (-not $NoProfileEdit) {
   Info "3) PATH + alias claude -> houston run"
-  $prof = $PROFILE.CurrentUserAllHosts
+  $prof = if ($ProfilePath) { $ProfilePath } else { $PROFILE.CurrentUserAllHosts }
   $profDir = Split-Path $prof -Parent
   if (-not (Test-Path $profDir)) { New-Item -ItemType Directory -Path $profDir -Force | Out-Null }
   $profText = if (Test-Path $prof) { Get-Content $prof -Raw } else { '' }
   $marker = '# >>> houston >>>'
   if ($profText -notmatch [regex]::Escape($marker)) {
+    # The dir goes into a single-quoted literal, where the only special
+    # character is the quote itself: doubled, a home like C:\Users\o'brien
+    # stays one string instead of breaking every new shell's profile.
+    $quoted = "'" + $BinDir.Replace("'", "''") + "'"
     $block = @"
 $marker
-if ((`$env:PATH -split [IO.Path]::PathSeparator) -notcontains '$BinDir') { `$env:PATH = '$BinDir' + [IO.Path]::PathSeparator + `$env:PATH }
+if ((`$env:PATH -split [IO.Path]::PathSeparator) -notcontains $quoted) { `$env:PATH = $quoted + [IO.Path]::PathSeparator + `$env:PATH }
 # <<< houston <<<
 "@
     Add-Content -Path $prof -Value "`n$block`n"
@@ -177,11 +248,15 @@ function claude { houston run @args }
 
   # Windows: also persist to the user environment so cmd/GUI sessions find it.
   if ($IsWindows) {
-    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-    if (($userPath -split ';') -notcontains $BinDir) {
-      [Environment]::SetEnvironmentVariable('Path', ($userPath.TrimEnd(';') + ';' + $BinDir), 'User')
+    $userPath = Get-UserPathRaw $UserEnvKey
+    if (-not $userPath.Value) {
+      # No user PATH yet (a fresh profile): this entry is the whole of it.
+      Set-UserPathRaw $UserEnvKey $BinDir $userPath.Kind
+      Ok "user PATH (Windows) created"
+    } elseif (-not (Test-PathHas $userPath.Value $BinDir)) {
+      Set-UserPathRaw $UserEnvKey ($userPath.Value.TrimEnd(';') + ';' + $BinDir) $userPath.Kind
       Ok "user PATH (Windows) updated"
-    }
+    } else { Ok "user PATH (Windows) already has $BinDir" }
   }
 }
 

@@ -30,6 +30,11 @@ pub struct Store {
     pub meta: HashMap<String, Meta>,
     /// Sorted by name.
     pub programs: Vec<Program>,
+    /// `.prog` files that exist but could not be read or parsed, one line each
+    /// (path and reason). They are left untouched on disk and are NOT in
+    /// `programs`; a caller should show these rather than let a program
+    /// silently vanish from the list.
+    pub unreadable: Vec<String>,
 }
 
 impl Store {
@@ -44,24 +49,25 @@ impl Store {
         fs::create_dir_all(dir.join("programs"))?;
         let meta = Self::read_meta_from_disk(&dir.join("store.json"))?;
         let mut programs = Vec::new();
-        if let Ok(entries) = fs::read_dir(dir.join("programs")) {
-            for e in entries.flatten() {
-                let p = e.path();
-                if !p.is_file() || p.extension().is_none_or(|x| x != "prog") {
-                    continue;
-                }
-                if let Some(prog) = fs::read(&p)
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<Program>(&b).ok())
-                {
-                    if !prog.name.is_empty() {
-                        programs.push(prog);
-                    }
-                }
+        let mut unreadable = Vec::new();
+        // A program that fails to load used to be dropped without a word: it
+        // just disappeared from the list. The file is still left alone (the
+        // writers refuse to replace what they cannot parse), but now it is
+        // reported.
+        for e in fs::read_dir(dir.join("programs"))?.flatten() {
+            let p = e.path();
+            if !p.is_file() || p.extension().is_none_or(|x| x != "prog") {
+                continue;
+            }
+            match read_program(&p) {
+                Ok(prog) if !prog.name.is_empty() => programs.push(prog),
+                Ok(_) => unreadable.push(format!("{}: program has no name", p.display())),
+                Err(e) => unreadable.push(format!("{}: {e}", p.display())),
             }
         }
         programs.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(Store { dir, meta, programs })
+        unreadable.sort();
+        Ok(Store { dir, meta, programs, unreadable })
     }
 
     fn meta_path(&self) -> PathBuf {
@@ -247,12 +253,19 @@ impl Store {
         let Some(known) = self.program_by_name(name) else { return Ok(()) };
         let path = prog_file(&self.dir, &known.name);
         let _lk = lock_for(&path)?;
-        let mut fresh: Program = serde_json::from_slice(&fs::read(&path)?)?;
+        let mut fresh = read_program(&path)?;
         f(&mut fresh);
         write_atomic(&path, &serde_json::to_vec_pretty(&fresh)?)?;
         self.remember_program(fresh);
         Ok(())
     }
+}
+
+/// Read one `.prog` manifest, tolerating a UTF-8 BOM (an editor's).
+fn read_program(p: &Path) -> io::Result<Program> {
+    let b = fs::read(p)?;
+    let b = b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&b);
+    serde_json::from_slice(b).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 /// The advisory lock guarding read-modify-write on a store file.
@@ -496,6 +509,24 @@ mod tests {
         s.add_to_program("work", "p/1").unwrap();
         let reloaded = Store::load_from(tmp.path().to_path_buf()).unwrap();
         assert_eq!(reloaded.program_by_name("Work").unwrap().missions, vec!["p/1".to_string()]);
+    }
+
+    #[test]
+    fn an_unreadable_program_is_reported_not_silently_dropped() {
+        let (tmp, mut s) = temp_store();
+        s.create_program("good", "").unwrap();
+        let progs = tmp.path().join("programs");
+        std::fs::write(progs.join("broken.prog"), b"{ not json").unwrap();
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend_from_slice(br#"{"name":"edited","description":"","missions":[]}"#);
+        std::fs::write(progs.join("edited.prog"), bom).unwrap();
+
+        let s = Store::load_from(tmp.path().to_path_buf()).unwrap();
+        let names: Vec<&str> = s.programs.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["edited", "good"], "a BOM is not a reason to lose a program");
+        assert_eq!(s.unreadable.len(), 1, "{:?}", s.unreadable);
+        assert!(s.unreadable[0].contains("broken.prog"), "{:?}", s.unreadable);
+        assert_eq!(std::fs::read(progs.join("broken.prog")).unwrap(), b"{ not json", "left untouched");
     }
 
     #[test]

@@ -59,6 +59,12 @@ pub struct QuotaWidget {
     rows: Vec<houston_core::usage::Usage>,
     loaded: bool,
     fresh: Fresh,
+    /// A probe this pane started has not landed yet. Without it every `r` —
+    /// or a held-down key's auto-repeat — spawned another thread probing the
+    /// same accounts.
+    probing: bool,
+    /// Probes started, for the guard's test.
+    probes: usize,
 }
 
 impl QuotaWidget {
@@ -70,13 +76,20 @@ impl QuotaWidget {
 
     /// Show what the cache has now and ask for newer numbers in the background.
     /// `force` is the `r` key: an explicit ask re-probes however fresh the
-    /// cache is, which is the whole point of asking.
-    fn refresh(&mut self, force: bool) {
+    /// cache is, which is the whole point of asking. `false` when a probe is
+    /// already running, in which case nothing new starts.
+    fn refresh(&mut self, force: bool) -> bool {
         let accs = accounts::load().unwrap_or_default();
         self.rows = houston_core::usage::read_utilization(&accs);
         self.loaded = true;
+        if self.probing {
+            return false;
+        }
+        self.probing = true;
+        self.probes += 1;
         let ttl = if force { Duration::ZERO } else { QUOTA_TTL };
         spawn_probe(accs, ttl, Duration::from_secs(4), std::sync::Arc::clone(&self.fresh));
+        true
     }
 }
 
@@ -175,9 +188,11 @@ impl Widget for QuotaWidget {
         }
         frame.render_widget(Paragraph::new(lines), area);
     }
-    fn on_key(&mut self, key: char, _w: &mut World) -> bool {
+    fn on_key(&mut self, key: char, world: &mut World) -> bool {
         if key == 'r' {
-            self.refresh(true);
+            if !self.refresh(true) {
+                world.status = "already refreshing quota…".into();
+            }
             true
         } else {
             false
@@ -190,6 +205,7 @@ impl Widget for QuotaWidget {
             self.refresh(false);
         } else if self.fresh.swap(false, std::sync::atomic::Ordering::Acquire) {
             // A background probe landed: pick it up without probing again.
+            self.probing = false;
             self.reload();
         }
     }
@@ -211,6 +227,8 @@ pub struct AccountsWidget {
     util: std::collections::HashMap<String, houston_core::usage::Usage>,
     loaded: bool,
     fresh: Fresh,
+    /// Same guard as `QuotaWidget::probing`, same reason.
+    probing: bool,
 }
 
 impl AccountsWidget {
@@ -228,6 +246,10 @@ impl AccountsWidget {
     /// cache is.
     fn probe(&mut self, accs: &[accounts::Account], force: bool) {
         self.reload(accs);
+        if self.probing {
+            return;
+        }
+        self.probing = true;
         let ttl = if force { Duration::ZERO } else { QUOTA_TTL };
         spawn_probe(accs.to_vec(), ttl, Duration::from_secs(3), std::sync::Arc::clone(&self.fresh));
     }
@@ -316,6 +338,7 @@ impl Widget for AccountsWidget {
             self.probe(&world.accounts, false);
         } else if self.fresh.swap(false, std::sync::atomic::Ordering::Acquire) {
             // A background probe landed: pick it up without probing again.
+            self.probing = false;
             self.reload(&world.accounts);
         }
     }
@@ -330,22 +353,56 @@ impl Widget for AccountsWidget {
 
 // -------------------------------------------------------------------- git --
 
+/// How long `git status` may take before the pane gives up on it.
+const GIT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The live git state of the selected mission's cwd: branch + dirty count.
-/// Refreshed when the selection's cwd changes (git is fast; no per-frame exec).
+/// Refreshed when the selection's cwd changes, on a background thread.
+///
+/// It used to run `git status` synchronously from `post_render`, i.e. on the
+/// render thread, with no timeout: moving the cursor onto a chat whose folder
+/// lives on a NAS or a disconnected drive froze the whole TUI for as long as
+/// the `is_dir` check and git took. Now the render only ever collects a result,
+/// and git runs through `process::output`, which kills it at the timeout.
 #[derive(Default)]
 pub struct GitWidget {
     cwd: String,
     text: String,
+    /// The in-flight lookup for `cwd`. Replaced, not waited on, when the
+    /// selection moves: the old thread's answer then has nowhere to go.
+    rx: Option<std::sync::mpsc::Receiver<String>>,
 }
 
 impl GitWidget {
+    /// Start computing `cwd`'s state off the render thread.
+    fn start(&mut self, cwd: String) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(Self::compute(&cwd));
+        });
+        self.rx = Some(rx);
+    }
+
+    /// Pick up a finished lookup, if any. Never blocks.
+    fn collect(&mut self) {
+        let Some(rx) = &self.rx else { return };
+        match rx.try_recv() {
+            Ok(text) => {
+                self.text = text;
+                self.rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.rx = None,
+        }
+    }
+
     fn compute(cwd: &str) -> String {
         if cwd.is_empty() || !std::path::Path::new(cwd).is_dir() {
             return String::new();
         }
-        let out = std::process::Command::new("git")
-            .args(["--no-optional-locks", "-C", cwd, "status", "--porcelain=v1", "-b"])
-            .output();
+        let mut cmd = std::process::Command::new("git");
+        cmd.args(["--no-optional-locks", "-C", cwd, "status", "--porcelain=v1", "-b"]);
+        let out = houston_core::process::output(&mut cmd, GIT_TIMEOUT, 1 << 20);
         let Ok(out) = out else { return String::new() };
         if !out.status.success() {
             return String::new();
@@ -369,7 +426,9 @@ impl Widget for GitWidget {
     }
     fn render(&self, area: Rect, frame: &mut Frame, world: &World, _focused: bool) {
         let p = &world.palette;
-        let line = if self.text.is_empty() {
+        let line = if self.rx.is_some() && self.text.is_empty() {
+            Line::styled("git: …", Style::new().fg(p.grey))
+        } else if self.text.is_empty() {
             Line::styled("(not a git repo)", Style::new().fg(p.grey))
         } else {
             Line::styled(self.text.clone(), Style::new().fg(p.fg).add_modifier(Modifier::DIM))
@@ -382,11 +441,15 @@ impl Widget for GitWidget {
     fn on_click(&mut self, _r: u16, _c: u16, _w: &mut World) {}
     fn on_scroll(&mut self, _up: bool, _w: &mut World) {}
     fn post_render(&mut self, _area: Rect, world: &World, _focused: bool) {
-        // Recompute only when the selected mission's cwd changes.
+        // Recompute only when the selected mission's cwd changes, and never here:
+        // this is the render thread.
+        self.collect();
         let cwd = world.selected().map(|m| m.cwd.clone()).unwrap_or_default();
         if cwd != self.cwd {
             self.cwd = cwd.clone();
-            self.text = Self::compute(&cwd);
+            // The previous chat's state must not stand in for this one's.
+            self.text.clear();
+            self.start(cwd);
         }
     }
 }
@@ -446,6 +509,58 @@ mod tests {
         let row = quota_row(&live, 8);
         assert!(row.starts_with("live    5h "), "{row}");
         assert!(row.contains(" 20"), "{row}");
+    }
+
+    /// `git status` ran inside `post_render` — the render thread — with no
+    /// timeout, so a chat on a NAS or an unplugged drive froze the TUI. The
+    /// render must only START the lookup and come back; the answer arrives on a
+    /// later frame.
+    #[test]
+    fn git_status_never_runs_on_the_render_thread() {
+        let mut world = crate::world::tests::test_world();
+        world.missions.push(houston_core::model::Mission {
+            id: "g".into(),
+            project: "p".into(),
+            cwd: env!("CARGO_MANIFEST_DIR").into(),
+            ..Default::default()
+        });
+        world.rebuild();
+        let mut w = GitWidget::default();
+        w.post_render(Rect::default(), &world, false);
+        assert!(w.rx.is_some(), "post_render computed git status itself instead of handing it off");
+        assert!(w.text.is_empty(), "nothing can be known yet without having blocked");
+
+        // The answer lands on a later frame (this crate lives in a git checkout).
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while w.rx.is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            w.post_render(Rect::default(), &world, false);
+        }
+        assert!(w.rx.is_none(), "the lookup never finished");
+        assert!(w.text.is_empty() || w.text.starts_with("git: "), "{}", w.text);
+    }
+
+    /// Every `r` (or a held key's auto-repeat) spawned another probe thread for
+    /// the same accounts. While one is in flight, `r` says so and starts nothing.
+    #[test]
+    fn quota_r_does_not_stack_probes() {
+        let mut world = crate::world::tests::test_world();
+        let mut w = QuotaWidget::default();
+        w.on_key('r', &mut world);
+        w.on_key('r', &mut world);
+        w.on_key('r', &mut world);
+        assert_eq!(w.probes, 1, "r started a probe while one was running");
+        assert!(world.status.contains("already"), "{}", world.status);
+
+        // Once it lands, `r` works again.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while w.probing && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            w.post_render(Rect::default(), &world, false);
+        }
+        assert!(!w.probing, "the probe never landed");
+        w.on_key('r', &mut world);
+        assert_eq!(w.probes, 2);
     }
 
     #[test]

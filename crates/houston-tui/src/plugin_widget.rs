@@ -130,6 +130,26 @@ impl Drop for PluginWidget {
     }
 }
 
+/// Make guest text safe to put in a cell.
+///
+/// ratatui's `Paragraph`/`Span` path writes whatever it is given, so without this
+/// a sandboxed guest could emit OSC 52 (write the clipboard), retitle the
+/// terminal or paint a fake prompt — escaping the very sandbox the WASM runtime
+/// exists to provide. `segments::sanitize` goes through `text::sanitize_line`:
+/// whole escape sequences (7- and 8-bit), C0/C1 and every bidi control. The edge
+/// spaces of a span are kept, because plugins lay out columns with them and
+/// `sanitize` trims.
+fn clean(raw: &str, max_chars: usize) -> String {
+    let lead = raw.len() - raw.trim_start_matches(' ').len();
+    let trail = if lead == raw.len() { 0 } else { raw.len() - raw.trim_end_matches(' ').len() };
+    let core = houston_core::segments::sanitize(raw, max_chars);
+    format!("{}{core}{}", " ".repeat(lead.min(max_chars)), " ".repeat(trail.min(max_chars)))
+}
+
+/// Characters kept per span and per title: far past any pane's width.
+const MAX_SPAN: usize = 512;
+const MAX_TITLE: usize = 120;
+
 fn style_of(s: &api::SpanStyle, world: &World) -> Style {
     let fg = s.fg.as_deref().map(parse_color).unwrap_or(world.palette.fg);
     let mut st = Style::new().fg(fg);
@@ -148,16 +168,18 @@ impl Widget for PluginWidget {
     }
 
     fn title(&self, _world: &World) -> String {
-        self.cache
-            .as_ref()
-            .and_then(|r| r.title.clone())
-            .unwrap_or_else(|| self.title.clone())
+        // Both sources are the plugin's: the guest's reply and its manifest.
+        let raw = self.cache.as_ref().and_then(|r| r.title.as_deref()).unwrap_or(&self.title);
+        clean(raw, MAX_TITLE)
     }
 
     fn render(&self, area: Rect, frame: &mut Frame, world: &World, _focused: bool) {
         if let Some(err) = &self.error {
             frame.render_widget(
-                Paragraph::new(Line::styled(format!("plugin error: {err}"), Style::new().fg(world.palette.grey))),
+                Paragraph::new(Line::styled(
+                    format!("plugin error: {}", clean(err, MAX_SPAN)),
+                    Style::new().fg(world.palette.grey),
+                )),
                 area,
             );
             return;
@@ -176,7 +198,7 @@ impl Widget for PluginWidget {
                 Line::from(
                     l.spans
                         .iter()
-                        .map(|sp| Span::styled(sp.text.clone(), style_of(&sp.style, world)))
+                        .map(|sp| Span::styled(clean(&sp.text, MAX_SPAN), style_of(&sp.style, world)))
                         .collect::<Vec<_>>(),
                 )
             })
@@ -286,6 +308,40 @@ mod tests {
         let mut world2 = empty_world();
         assert!(w.on_key('r', &mut world2));
         assert!(w.cache.is_none());
+    }
+
+    /// S2: a guest's spans and title reach the terminal through ratatui, which
+    /// does not filter control characters. An OSC 52 in a span would write the
+    /// user's clipboard; a C1 CSI (U+009B) is a one-character escape; bidi
+    /// controls reorder what is shown. None of it may reach a buffer cell.
+    #[test]
+    fn escape_sequences_from_a_plugin_never_reach_the_buffer() {
+        let evil = "\u{1b}]52;c;SGVsbG8=\u{7}\u{1b}[2J\u{9b}31m\u{202e}gnp.exe\u{1b}]0;pwned\u{1b}\\";
+        let mut w = PluginWidget::new_wasm("p".into(), "P\u{1b}]0;manifest\u{7}".into(), Err(anyhow::anyhow!("x")), serde_json::Value::Null);
+        w.error = None;
+        w.cache = Some(api::Response {
+            title: Some(format!("T{evil}")),
+            lines: vec![api::Line {
+                spans: vec![api::Span::plain("  ok"), api::Span::plain(evil), api::Span::plain("end  ")],
+            }],
+            effects: Vec::new(),
+        });
+        let world = empty_world();
+        let backend = ratatui::backend::TestBackend::new(80, 6);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        term.draw(|f| crate::render_pane(&w, Rect::new(0, 0, 80, 6), f, &world, true)).unwrap();
+        let cells: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        for c in cells.chars() {
+            assert!(!c.is_control(), "control character U+{:04X} reached the buffer: {cells:?}", c as u32);
+            assert!(!matches!(c as u32, 0x200e | 0x200f | 0x202a..=0x202e | 0x2066..=0x2069), "bidi control reached the buffer");
+        }
+        assert!(!cells.contains("52;c;"), "the OSC payload was printed: {cells:?}");
+        assert!(!cells.contains("pwned"), "{cells:?}");
+        // The plugin's own spacing survives: columns are built from edge spaces.
+        assert!(cells.contains("  ok"), "{cells:?}");
+        // And the manifest title, before the guest answers, is cleaned too.
+        w.cache = None;
+        assert_eq!(w.title(&world), "P");
     }
 
     /// The structural property behind removing the exec runtime: a manifest can

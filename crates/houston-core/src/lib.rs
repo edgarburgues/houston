@@ -17,6 +17,10 @@
 //! - `store`   — mutable state: per-mission Meta + Programs (store.json / .prog).
 //! - `scan`    — streaming .jsonl transcript parser, multi-root discovery,
 //!   logical-key dedup and the incremental scan cache.
+//! - `os`      — the agentic OS kernel: agents, the task queue, and the
+//!   quota-aware scheduler over `claude --bg`.
+//!   Personal for now: only built with the `agentic-os` feature, and not part
+//!   of the public tree.
 //!
 //! Everything here is synchronous and side-effect-light; the TUI schedules it
 //! off the render thread.
@@ -39,6 +43,8 @@ pub mod heal;
 pub mod hooks;
 pub mod launch;
 pub mod model;
+#[cfg(feature = "agentic-os")]
+pub mod os;
 pub mod paths;
 pub mod process;
 pub mod plugin;
@@ -50,6 +56,15 @@ pub mod settings_schema;
 pub mod store;
 pub mod text;
 pub mod update;
+
+/// Unix seconds now — the one clock for stamps Houston writes (the journal, the
+/// live-session snapshot, `last_use`, and the OS when it is built).
+pub fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
 
 /// One process-wide lock for tests that set environment variables. It must be
 /// shared across MODULES: `HOUSTON_HOME` is global to the process, so a

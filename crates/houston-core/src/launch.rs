@@ -32,9 +32,19 @@ fn set_browser_self(cmd: &mut Command) {
     }
 }
 
+/// The seam that swaps `claude` for a fake in this crate's tests (the OS
+/// kernel's tick is tested against `examples/fake_claude.rs`). It exists only
+/// in a test build of houston-core, so nothing a person runs can read it.
+#[cfg(test)]
+pub(crate) static TEST_CLAUDE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
 /// Locate the real `claude` executable: PATH first (honoring PATHEXT on
 /// Windows), then ~/.local/bin, else the bare name.
 pub fn claude_bin() -> PathBuf {
+    #[cfg(test)]
+    if let Some(p) = TEST_CLAUDE.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return p;
+    }
     if let Some(p) = which("claude") {
         return p;
     }
@@ -150,6 +160,7 @@ pub fn resume_command(session_id: &str, cwd: &str, transcript_path: &str, prefs:
     if !cwd.is_empty() && Path::new(cwd).is_dir() {
         cmd.current_dir(cwd);
     }
+    strip_session_env(&mut cmd);
     cmd.env_remove("CLAUDE_CONFIG_DIR");
     if let Some(dir) = config_dir {
         cmd.env("CLAUDE_CONFIG_DIR", dir);
@@ -245,6 +256,46 @@ pub fn launch_command(account_id: &str, config_dir: Option<&Path>) -> Command {
 /// anything else, including Claude's own `/resume`.
 pub const PROJECT_DIR_NAME_ENV: &str = "CLAUDE_CODE_PROJECT_DIR_NAME";
 
+/// `CLAUDE_CODE_*` variables that are the person's configuration rather than a
+/// running session's identity, and so are passed on. Without the first,
+/// claude on Windows cannot find its shell.
+const KEPT_CLAUDE_CODE_ENV: &[&str] = &[
+    "CLAUDE_CODE_GIT_BASH_PATH",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
+    "CLAUDE_CODE_SKIP_VERTEX_AUTH",
+    "CLAUDE_CODE_USE_POWERSHELL_TOOL",
+    "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+];
+
+/// Whether an inherited variable belongs to the claude session Houston is
+/// running inside, and must not reach a claude Houston starts.
+fn is_session_env(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    n == "CLAUDECODE"
+        || n == "CLAUDE_PID"
+        || (n.starts_with("CLAUDE_CODE_") && !KEPT_CLAUDE_CODE_ENV.contains(&n.as_str()))
+}
+
+/// Clear what a surrounding claude session put in Houston's environment.
+///
+/// Houston is often run FROM a session — a mod's tick, a chat calling `houston
+/// os work`, `houston run` typed in a Claude terminal — and that session's
+/// `CLAUDECODE`, `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_ENTRYPOINT`, … would
+/// otherwise reach the claude Houston starts, which may take itself for a
+/// nested session (and refuse, or report itself as the parent).
+/// `CLAUDE_CODE_PROJECT_DIR_NAME` goes too, for the reason on that constant.
+pub fn strip_session_env(cmd: &mut Command) {
+    for (k, _) in std::env::vars_os() {
+        if k.to_str().is_some_and(is_session_env) {
+            cmd.env_remove(k);
+        }
+    }
+    cmd.env_remove(PROJECT_DIR_NAME_ENV);
+}
+
 /// Where a `CLAUDE_CODE_PROJECT_DIR_NAME` is in force despite the strip above:
 /// an account's `settings.json` `env` block, which Claude applies itself and no
 /// child environment can undo. Reported, never edited — it is the user's file and
@@ -265,9 +316,7 @@ pub fn project_dir_name_overrides(accs: &[accounts::Account]) -> Vec<(String, St
 }
 
 fn now_stamp() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    format!("@{secs}")
+    format!("@{}", crate::now_secs().max(0))
 }
 
 #[cfg(test)]
@@ -289,6 +338,39 @@ mod tests {
             .get_envs()
             .any(|(k, v)| k == std::ffi::OsStr::new(PROJECT_DIR_NAME_ENV) && v.is_none());
         assert!(removed, "{PROJECT_DIR_NAME_ENV} must be cleared for the child");
+    }
+
+    /// A resume typed inside a Claude terminal inherits that session's
+    /// identity; it must not reach the claude being resumed. The person's own
+    /// `CLAUDE_CODE_*` configuration still does.
+    #[test]
+    fn a_resume_does_not_inherit_the_surrounding_session() {
+        let _g = crate::TEST_ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let vars = [
+            ("CLAUDECODE", "1"),
+            ("CLAUDE_CODE_SESSION_ID", "outer"),
+            (PROJECT_DIR_NAME_ENV, "elsewhere"),
+            ("CLAUDE_CODE_GIT_BASH_PATH", "C:\\bash.exe"),
+        ];
+        unsafe {
+            std::env::set_var("HOUSTON_HOME", tmp.path());
+            for (k, v) in vars {
+                std::env::set_var(k, v);
+            }
+        }
+        let cmd = resume_command("s", "", "", &Launch::default());
+        let removed = |name: &str| cmd.get_envs().any(|(k, v)| k.eq_ignore_ascii_case(name) && v.is_none());
+        let (a, b, c, d) =
+            (removed("CLAUDECODE"), removed("CLAUDE_CODE_SESSION_ID"), removed(PROJECT_DIR_NAME_ENV), removed("CLAUDE_CODE_GIT_BASH_PATH"));
+        unsafe {
+            for (k, _) in vars {
+                std::env::remove_var(k);
+            }
+            std::env::remove_var("HOUSTON_HOME");
+        }
+        assert!(a && b && c, "the outer session's variables must be cleared");
+        assert!(!d, "the person's configuration is passed on");
     }
 
     #[test]

@@ -18,7 +18,9 @@
 //! The TUI submits calls to a worker without waiting. Each guest runs in a
 //! separate killable process, containing WasmHost's internal execution thread.
 //! ProcHost bounds request writes and response reads, and kills the child on
-//! timeout or protocol failure. In-process WasmHost is for that child and tests;
+//! timeout or protocol failure. Every guest store runs under StoreLimits (64 MiB
+//! of linear memory, one instance), and on Windows the child sits in a
+//! kill-on-close job with a commit ceiling. In-process WasmHost is for that child and tests;
 //! it cannot stop a runaway thread and must not host untrusted guests in the UI.
 
 #![allow(clippy::doc_lazy_continuation)]
@@ -27,9 +29,43 @@ use houston_api as api;
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
-use wasmtime::{Engine, Instance, Memory, Module, Store, TypedFunc};
+use wasmtime::{Engine, Instance, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// How long a plugin child may take to compile and instantiate its module
+/// before it says it is ready. Separate from the per-call timeout on purpose:
+/// compiling is the HOST's work and grows with module size, so charging it to
+/// the first call meant a big enough plugin could never answer in time and was
+/// killed and recompiled on every single call.
+pub const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The most linear memory one guest may hold. A pane's worth of state is
+/// kilobytes; without a cap `memory.grow` succeeds up to 4 GiB and the guest
+/// can touch all of it inside one call's timeout.
+pub const MAX_GUEST_MEMORY: usize = 64 << 20;
+
+/// Commit ceiling for the whole plugin CHILD process (Windows job object):
+/// the guest's 64 MiB plus the engine, the compiled code and the host's own
+/// buffers. A backstop under the store limits, not the primary bound.
+#[cfg(windows)]
+const MAX_CHILD_PROCESS_MEMORY: usize = 512 << 20;
+
+/// The line a plugin child prints once its module is compiled and
+/// instantiated, before reading any call.
+const READY_LINE: &str = r#"{"ready":true}"#;
+
+/// The resource limits every guest store runs under. A guest that asks for
+/// more gets `memory.grow == -1` (or fails to instantiate), never the memory.
+fn guest_limits() -> StoreLimits {
+    StoreLimitsBuilder::new()
+        .memory_size(MAX_GUEST_MEMORY)
+        .memories(1)
+        .tables(4)
+        .table_elements(10_000)
+        .instances(1)
+        .build()
+}
 
 /// Cap on ONE reply from an isolated plugin. A pane's worth of text is
 /// kilobytes; this leaves room for a generous preview while making it
@@ -116,7 +152,8 @@ impl WasmHost {
             let init = (|| -> anyhow::Result<Ctx> {
                 let engine = Engine::default();
                 let module = Module::new(&engine, &bytes)?;
-                let mut store = Store::new(&engine, ());
+                let mut store = Store::new(&engine, guest_limits());
+                store.limiter(|l| l);
                 let instance = Instance::new(&mut store, &module, &[])
                     .context("instantiating plugin (it must import nothing)")?;
                 let memory = instance
@@ -187,6 +224,12 @@ impl WasmHost {
 /// child process can simply be KILLED, which is the only way to actually bound
 /// a plugin's CPU. The child is persistent, so plugins keep their internal
 /// state across calls, and is respawned on the next call after a kill.
+///
+/// The protocol: the child prints a ready line once its module is compiled and
+/// instantiated (bounded by the startup timeout, not the call timeout), then
+/// answers one line per call. A reply of `{"error": ...}` is the GUEST failing a
+/// call: the child is healthy and is kept. Only a timeout, a dead pipe or a
+/// reply that breaks the protocol costs a kill and a respawn.
 pub struct ProcHost {
     inner: std::sync::Mutex<Proc>,
 }
@@ -196,13 +239,29 @@ struct Proc {
     exe: std::path::PathBuf,
     module: std::path::PathBuf,
     timeout: Duration,
+    startup_timeout: Duration,
     live: Option<Live>,
 }
+
+/// One line from the child, or the reason there is no usable line.
+type Reply = Result<String, String>;
 
 struct Live {
     child: std::process::Child,
     stdin: Option<std::process::ChildStdin>,
-    lines: mpsc::Receiver<String>,
+    lines: mpsc::Receiver<Reply>,
+    /// Kill-on-close job with a memory ceiling; dropping it kills the child,
+    /// and so does this process dying without running any destructor.
+    #[cfg(windows)]
+    _job: Option<job::Job>,
+}
+
+/// Why a call failed, which decides whether the child survives it.
+enum CallError {
+    /// The guest answered `{"error": ...}`: its problem, not the process's.
+    Guest(anyhow::Error),
+    /// Timeout, dead pipe, protocol violation: the child cannot be trusted.
+    Fatal(anyhow::Error),
 }
 
 impl ProcHost {
@@ -210,7 +269,24 @@ impl ProcHost {
     /// `<exe> wasm-host <module>`. Nothing is spawned until the first call, so
     /// mounting a pane is free.
     pub fn new(exe: std::path::PathBuf, module: std::path::PathBuf, timeout: Duration) -> Self {
-        ProcHost { inner: std::sync::Mutex::new(Proc { exe, module, timeout, live: None }) }
+        ProcHost {
+            inner: std::sync::Mutex::new(Proc {
+                exe,
+                module,
+                timeout,
+                startup_timeout: DEFAULT_STARTUP_TIMEOUT,
+                live: None,
+            }),
+        }
+    }
+
+    /// Override how long a child may take to become ready (compile and
+    /// instantiate). The default is generous; tests use a short one.
+    pub fn with_startup_timeout(self, startup: Duration) -> Self {
+        if let Ok(mut p) = self.inner.lock() {
+            p.startup_timeout = startup;
+        }
+        self
     }
 
     /// Run one call. A hung guest is killed (not merely abandoned) and the next
@@ -246,22 +322,36 @@ impl Proc {
         scrub_env(&mut cmd);
         let mut child =
             cmd.spawn().with_context(|| format!("spawning the plugin host for {}", self.module.display()))?;
+        // Into the job straight away: the child still has to start, build an
+        // engine and compile before any guest code runs (that only happens at
+        // instantiation). Failing to create a job is not fatal; the store
+        // limits still bound the guest.
+        #[cfg(windows)]
+        let job = job::Job::contain(&child, MAX_CHILD_PROCESS_MEMORY).ok();
         let stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin for the plugin host"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout for the plugin host"))?;
         // A reader thread turns blocking line reads into something we can wait
         // on with a timeout. It ends when the child's stdout closes.
-        let (tx, rx) = mpsc::channel::<String>();
+        let (tx, rx) = mpsc::channel::<Reply>();
         std::thread::spawn(move || {
             // Bounded read: a plugin's reply is a pane's worth of text, so an
             // unbounded `lines()` would let a buggy or hostile guest exhaust
             // memory in the PARENT — the one process that must survive.
             let mut r = BufReader::new(stdout).take(MAX_REPLY_BYTES);
             loop {
-                let mut line = String::new();
-                match r.read_line(&mut line) {
+                let mut line = Vec::new();
+                match r.read_until(b'\n', &mut line) {
                     Ok(0) => break, // child closed stdout
+                    Ok(_) if !line.ends_with(b"\n") && r.limit() == 0 => {
+                        // The cap ran out mid-line. Say so plainly instead of
+                        // handing on a truncated line that reads as bad JSON,
+                        // and stop: the rest of that line is not a reply.
+                        let _ = tx.send(Err(format!("plugin reply exceeds {} MiB", MAX_REPLY_BYTES >> 20)));
+                        break;
+                    }
                     Ok(_) => {
-                        if tx.send(line.trim_end().to_string()).is_err() {
+                        let text = String::from_utf8_lossy(&line).trim_end().to_string();
+                        if tx.send(Ok(text)).is_err() {
                             break;
                         }
                         // Refill the allowance for the NEXT reply; the cap is
@@ -272,8 +362,32 @@ impl Proc {
                 }
             }
         });
-        self.live = Some(Live { child, stdin: Some(stdin), lines: rx });
-        Ok(())
+        self.live = Some(Live {
+            child,
+            stdin: Some(stdin),
+            lines: rx,
+            #[cfg(windows)]
+            _job: job,
+        });
+        // Wait for the ready line under the STARTUP budget. A module that fails
+        // to load answers `{"error": ...}` and exits instead.
+        let ready = self.live.as_ref().map(|l| l.lines.recv_timeout(self.startup_timeout));
+        let outcome = match ready {
+            Some(Ok(Ok(line))) if line == READY_LINE => Ok(()),
+            Some(Ok(Ok(line))) => Err(match error_field(&line) {
+                Some(e) => anyhow!(e),
+                None => anyhow!("plugin host did not start: unexpected {:?}", line.chars().take(80).collect::<String>()),
+            }),
+            Some(Ok(Err(e))) => Err(anyhow!(e)),
+            Some(Err(mpsc::RecvTimeoutError::Timeout)) => Err(anyhow!("plugin timed out starting")),
+            Some(Err(mpsc::RecvTimeoutError::Disconnected)) | None => {
+                Err(anyhow!("plugin host exited during startup"))
+            }
+        };
+        if outcome.is_err() {
+            self.kill();
+        }
+        outcome
     }
 
     /// Kill the child and forget it; the next call respawns.
@@ -288,50 +402,65 @@ impl Proc {
         if self.live.is_none() {
             self.spawn()?;
         }
-        let timeout = self.timeout;
-        let result = (|| -> anyhow::Result<api::Response> {
-            use std::io::Write;
-            let live = self.live.as_mut().ok_or_else(|| anyhow!("plugin host is gone"))?;
-            // Drain any late reply from a previously timed-out call so requests
-            // and responses can never desync.
-            while live.lines.try_recv().is_ok() {}
-            let mut msg = serde_json::to_vec(c)?;
-            msg.push(b'\n');
-            // Startup may hang before the guest reads stdin. The write itself
-            // must share the deadline, including requests larger than a pipe.
-            let started = std::time::Instant::now();
-            let mut stdin = live.stdin.take().ok_or_else(|| anyhow!("plugin stdin is unavailable"))?;
-            let (tx, rx) = mpsc::channel();
-            std::thread::spawn(move || {
-                let result = stdin.write_all(&msg).and_then(|_| stdin.flush());
-                let _ = tx.send((stdin, result));
-            });
-            let (stdin, written) = rx.recv_timeout(timeout).map_err(|_| anyhow!("plugin timed out writing request"))?;
-            live.stdin = Some(stdin);
-            written.context("writing to the plugin host")?;
-            match live.lines.recv_timeout(timeout.saturating_sub(started.elapsed())) {
-                Ok(line) => {
-                    // The child replies either a Response or {"error": "..."};
-                    // checking for the error field first keeps a plugin that
-                    // legitimately has no lines from being read as a failure.
-                    let v: serde_json::Value = serde_json::from_str(&line)
-                        .map_err(|e| anyhow!("plugin host sent invalid JSON: {e}"))?;
-                    if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
-                        return Err(anyhow!(err.to_string()));
-                    }
-                    serde_json::from_value(v).context("plugin reply was not valid houston-api JSON")
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => Err(anyhow!("plugin timed out")),
-                Err(mpsc::RecvTimeoutError::Disconnected) => Err(anyhow!("plugin host exited")),
+        match self.exchange(c) {
+            Ok(r) => Ok(r),
+            // The guest said no; the child is fine and keeps its state.
+            Err(CallError::Guest(e)) => Err(e),
+            // A timeout means the guest is spinning: kill it so it stops burning
+            // a core. A dead pipe means the child is already gone. A reply that
+            // breaks the protocol means it cannot be trusted. Drop it.
+            Err(CallError::Fatal(e)) => {
+                self.kill();
+                Err(e)
             }
-        })();
-        // A timeout means the guest is spinning: kill it so it stops burning a
-        // core. A dead pipe means the child is already gone. Either way, drop it.
-        if result.is_err() {
-            self.kill();
         }
-        result
     }
+
+    fn exchange(&mut self, c: &api::Call) -> Result<api::Response, CallError> {
+        use std::io::Write;
+        let fatal = CallError::Fatal;
+        let timeout = self.timeout;
+        let live = self.live.as_mut().ok_or_else(|| fatal(anyhow!("plugin host is gone")))?;
+        // Drain any late reply from a previously timed-out call so requests
+        // and responses can never desync.
+        while live.lines.try_recv().is_ok() {}
+        let mut msg = serde_json::to_vec(c).map_err(|e| fatal(e.into()))?;
+        msg.push(b'\n');
+        // A guest stuck in a previous call may not be reading stdin. The write
+        // itself must share the deadline, including requests larger than a pipe.
+        let started = std::time::Instant::now();
+        let mut stdin = live.stdin.take().ok_or_else(|| fatal(anyhow!("plugin stdin is unavailable")))?;
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = stdin.write_all(&msg).and_then(|_| stdin.flush());
+            let _ = tx.send((stdin, result));
+        });
+        let (stdin, written) =
+            rx.recv_timeout(timeout).map_err(|_| fatal(anyhow!("plugin timed out writing request")))?;
+        live.stdin = Some(stdin);
+        written.context("writing to the plugin host").map_err(fatal)?;
+        let line = match live.lines.recv_timeout(timeout.saturating_sub(started.elapsed())) {
+            Ok(Ok(line)) => line,
+            Ok(Err(e)) => return Err(fatal(anyhow!(e))),
+            Err(mpsc::RecvTimeoutError::Timeout) => return Err(fatal(anyhow!("plugin timed out"))),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(fatal(anyhow!("plugin host exited"))),
+        };
+        // The child replies either a Response or {"error": "..."}; checking for
+        // the error field first keeps a plugin that legitimately has no lines
+        // from being read as a failure.
+        let v: serde_json::Value =
+            serde_json::from_str(&line).map_err(|e| fatal(anyhow!("plugin host sent invalid JSON: {e}")))?;
+        if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+            return Err(CallError::Guest(anyhow!(err.to_string())));
+        }
+        serde_json::from_value(v).context("plugin reply was not valid houston-api JSON").map_err(fatal)
+    }
+}
+
+/// The `error` field of a `{"error": "..."}` line, if that is what it is.
+fn error_field(line: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    v.get("error")?.as_str().map(str::to_string)
 }
 
 impl Drop for Proc {
@@ -340,17 +469,27 @@ impl Drop for Proc {
     }
 }
 
-/// The child side of `ProcHost`: load the module and serve one JSON `Call` per
-/// input line, writing one JSON reply per line. Errors are replied as
-/// `{"error": "..."}` rather than exiting, so a bad call doesn't cost a respawn.
-/// Returns when stdin closes.
+/// The child side of `ProcHost`: load the module, announce readiness, and serve
+/// one JSON `Call` per input line, writing one JSON reply per line. Errors are
+/// replied as `{"error": "..."}` rather than exiting, so a bad call doesn't
+/// cost a respawn. Returns when stdin closes.
 pub fn serve_stdio(module: &Path) -> anyhow::Result<()> {
     use std::io::{BufRead, Write};
+    let mut out = std::io::stdout();
     // Reuse the in-process host: inside this child a runaway only wedges THIS
     // process, which the parent kills.
-    let host = WasmHost::load(module, Duration::from_secs(3600))?;
+    let host = match WasmHost::load(module, Duration::from_secs(3600)) {
+        Ok(h) => h,
+        Err(e) => {
+            // Tell the parent why, on the channel it is reading, then exit.
+            let line = serde_json::to_string(&serde_json::json!({"error": format!("{e:#}")}))?;
+            let _ = writeln!(out, "{line}").and_then(|_| out.flush());
+            return Err(e);
+        }
+    };
+    writeln!(out, "{READY_LINE}")?;
+    out.flush()?;
     let stdin = std::io::stdin();
-    let mut out = std::io::stdout();
     for line in stdin.lock().lines().map_while(Result::ok) {
         if line.trim().is_empty() {
             continue;
@@ -369,9 +508,70 @@ pub fn serve_stdio(module: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The smallest possible Windows job wrapper for the plugin child. houston-core
+/// has a fuller one, but it is private to that crate and built for a suspended
+/// spawn; this one only needs kill-on-close and a memory ceiling.
+#[cfg(windows)]
+mod job {
+    use std::os::windows::io::AsRawHandle;
+    use std::{io, mem::size_of, process::Child, ptr};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+    };
+
+    pub(crate) struct Job(pub(crate) HANDLE);
+
+    // SAFETY: a job handle is a plain kernel handle, usable from any thread.
+    unsafe impl Send for Job {}
+
+    impl Job {
+        /// Put `child` in a new job that kills it when the job handle closes
+        /// and refuses it more than `max_memory` bytes of committed memory.
+        pub(crate) fn contain(child: &Child, max_memory: usize) -> io::Result<Job> {
+            // SAFETY: the limits struct is initialised and of the declared
+            // size; the handle is owned by `Job` and closed exactly once.
+            unsafe {
+                let raw = CreateJobObjectW(ptr::null(), ptr::null());
+                if raw.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                let job = Job(raw);
+                let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+                limits.BasicLimitInformation.LimitFlags =
+                    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+                limits.ProcessMemoryLimit = max_memory;
+                if SetInformationJobObject(
+                    raw,
+                    JobObjectExtendedLimitInformation,
+                    &limits as *const _ as *const _,
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                ) == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                if AssignProcessToJobObject(raw, child.as_raw_handle() as HANDLE) == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(job)
+            }
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: owned handle, closed once.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 /// The wasmtime state, owned by the plugin thread.
 struct Ctx {
-    store: Store<()>,
+    store: Store<StoreLimits>,
     memory: Memory,
     alloc: TypedFunc<u32, u32>,
     call: TypedFunc<(u32, u32), u64>,
@@ -399,6 +599,11 @@ impl Ctx {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tests that set process environment variables must not interleave:
+    /// one setting a secret between another's scrub and spawn would leak it
+    /// into that child and fail the test for a reason that is not a bug.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn wat_guest(json: &str) -> String {
         let off = 1024u64;
@@ -451,6 +656,7 @@ mod tests {
 
     #[test]
     fn scrub_env_removes_them_from_a_real_command() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut cmd = std::process::Command::new("cmd");
         // Command::get_envs only reports EXPLICIT changes, so a removal shows up
         // as (name, None) — which is exactly what the child will not inherit.
@@ -465,6 +671,107 @@ mod tests {
         assert!(removed.iter().any(|k| k == "CLAUDE_CONFIG_DIR"), "got {removed:?}");
         assert!(removed.iter().any(|k| k == "HOUSTON_TEST_SECRET_TOKEN"), "got {removed:?}");
         unsafe { std::env::remove_var("HOUSTON_TEST_SECRET_TOKEN") };
+    }
+
+    /// The child's environment is what the OS actually hands it, not what
+    /// `Command::get_envs` claims: run a real process that prints its
+    /// environment and look for the secrets there.
+    #[test]
+    fn a_real_child_sees_none_of_the_withheld_variables() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::set_var("HOUSTON_TEST_CHILD_API_KEY", "leak-me-1") };
+        unsafe { std::env::set_var("Houston_Signing_Key", "leak-me-2") };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C", "set"]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = std::process::Command::new("env");
+        scrub_env(&mut cmd);
+        let out = cmd.output().expect("run a process that prints its environment");
+        let env = String::from_utf8_lossy(&out.stdout).to_string();
+        unsafe { std::env::remove_var("HOUSTON_TEST_CHILD_API_KEY") };
+        unsafe { std::env::remove_var("Houston_Signing_Key") };
+        assert!(env.to_ascii_uppercase().contains("PATH="), "the dump is real: {}", &env[..env.len().min(200)]);
+        assert!(!env.contains("leak-me-1"), "a secret-shaped variable reached the child");
+        assert!(!env.contains("leak-me-2"), "a case-variant of a denied name reached the child");
+        for line in env.lines() {
+            let name = line.split('=').next().unwrap_or_default();
+            assert!(!env_is_denied(name), "{name} reached the child");
+        }
+    }
+
+    /// The guest's memory is capped: asking for 1 GiB more gets -1, not the
+    /// memory. Same check as the process-level test, without a process.
+    #[test]
+    fn guest_memory_growth_is_capped() {
+        let grow = |pages: u32| {
+            format!(
+                r#"(module
+  (memory (export "memory") 1)
+  (func (export "houston_alloc") (param i32) (result i32) (i32.const 0))
+  (func (export "houston_call") (param i32) (param i32) (result i64)
+    (if (i32.eq (memory.grow (i32.const {pages})) (i32.const -1)) (then unreachable))
+    (i64.const 0)))"#
+            )
+        };
+        let call = api::Call::Render { req: api::RenderRequest::default() };
+        // The guest traps only if the grow was REFUSED; otherwise its empty
+        // reply fails to parse as JSON, which is a different error.
+        let host = WasmHost::from_bytes(grow(16384), DEFAULT_TIMEOUT).unwrap();
+        let err = host.call(&call).unwrap_err();
+        assert!(format!("{err:#}").contains("trapped"), "a 1 GiB grow must be refused: {err:#}");
+        // Up to the cap is fine (1 + 512 pages = 32 MiB).
+        let host = WasmHost::from_bytes(grow(512), DEFAULT_TIMEOUT).unwrap();
+        let err = host.call(&call).unwrap_err();
+        assert!(!format!("{err:#}").contains("trapped"), "32 MiB is within the cap: {err:#}");
+    }
+
+    /// The job really carries both limits, and closing it really kills the
+    /// child. Store limits stop a guest first, so no plugin test reaches the
+    /// job's memory ceiling; this pins the backstop on its own.
+    #[cfg(windows)]
+    #[test]
+    fn the_job_kills_on_close_and_caps_memory() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            IsProcessInJob, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+        };
+        // Something that waits on stdin until killed.
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let job = job::Job::contain(&child, MAX_CHILD_PROCESS_MEMORY).expect("a job can be created");
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        let mut in_job = 0;
+        // SAFETY: valid handles and a correctly sized out-struct.
+        unsafe {
+            IsProcessInJob(child.as_raw_handle() as _, job.0, &mut in_job);
+            QueryInformationJobObject(
+                job.0,
+                JobObjectExtendedLimitInformation,
+                &mut info as *mut _ as *mut _,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            );
+        }
+        assert_ne!(in_job, 0, "the child is in the job");
+        let flags = info.BasicLimitInformation.LimitFlags;
+        assert_ne!(flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, 0, "kill-on-close is set");
+        assert_ne!(flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY, 0, "the memory ceiling is set");
+        assert_eq!(info.ProcessMemoryLimit, MAX_CHILD_PROCESS_MEMORY);
+        drop(job);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while child.try_wait().unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline, "closing the job must kill the child");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]

@@ -16,6 +16,7 @@
 
 use crate::accounts::Account;
 use crate::flock;
+use crate::jsonedit;
 use crate::paths::home;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -237,7 +238,7 @@ pub struct FixResult {
 fn seed_config_json() -> Vec<u8> {
     if let Ok(b) = fs::read(home().join(".claude.json")) {
         if let Ok(mut m) = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&b) {
-            m.remove("oauthAccount");
+            m.shift_remove("oauthAccount");
             if let Ok(out) = serde_json::to_vec_pretty(&m) {
                 return out;
             }
@@ -311,12 +312,66 @@ pub fn fix(accs: &[Account]) -> std::io::Result<FixResult> {
     Ok(res)
 }
 
-/// Force-copy the shared seed files (settings.json, mcp.json) into every
-/// account, OVERWRITING the per-account copies. Settings are seeded (copied),
-/// not linked — each account keeps its own file so they *can* diverge — which
-/// means edits to the shared file never propagate on their own; this is the
-/// explicit propagation step. Anything overwritten is kept as `.bak`, so a
-/// resync is never a silent data loss.
+/// Top-level `settings.json` keys another subsystem owns, which a resync must
+/// never copy over: the status line (`claude_settings`), hooks (`hooks`),
+/// plugin enablement (`fleet`), and everything `policy` propagates with its own
+/// dry-run-first command. One owner per key, or two subsystems fight over a file.
+/// `cleanupPeriodDays` is handled apart: it may be raised, never lowered.
+fn owned_elsewhere(key: &str) -> bool {
+    matches!(key, "statusLine" | "hooks" | "enabledPlugins") || crate::policy::is_known(key)
+}
+
+const CLEANUP_KEY: &str = "cleanupPeriodDays";
+
+/// The entries of the shared seed `src` that a resync may write into `dst`
+/// (an account's copy of `file`), and the owned keys it left alone because
+/// they differ.
+fn resync_plan(file: &str, src: &jsonedit::Obj, dst: &jsonedit::Obj) -> (jsonedit::Obj, Vec<String>) {
+    let mut set = jsonedit::Obj::new();
+    let mut left = Vec::new();
+    for (k, v) in src {
+        if dst.get(k) == Some(v) {
+            continue;
+        }
+        if file == "settings.json" && k == CLEANUP_KEY {
+            // Retention is the one value whose wrong direction deletes history:
+            // a resync may extend it, never shorten it. Unset means Claude's
+            // default, which is what a lower seed would be compared against.
+            let cur = dst.get(k).and_then(serde_json::Value::as_i64).unwrap_or(crate::claude_settings::DEFAULT_CLEANUP_DAYS);
+            match v.as_i64() {
+                Some(new) if new > cur => {
+                    set.insert(k.clone(), v.clone());
+                }
+                _ => left.push(k.clone()),
+            }
+            continue;
+        }
+        if file == "settings.json" && owned_elsewhere(k) {
+            left.push(k.clone());
+            continue;
+        }
+        set.insert(k.clone(), v.clone());
+    }
+    (set, left)
+}
+
+/// Propagate the shared seed files (settings.json, mcp.json) into every
+/// account. Settings are seeded (copied), not linked — each account keeps its
+/// own file so they *can* diverge — which means edits to the shared file never
+/// propagate on their own; this is the explicit propagation step.
+///
+/// It MERGES the seed's top-level keys into each account's file; it does not
+/// replace the file. Replacing it wholesale (as this used to, with a plain
+/// `fs::write`) wiped keys other subsystems own — the status line, hooks, plugin
+/// enablement, policy keys — and could LOWER `cleanupPeriodDays`, which is the
+/// one change that deletes history. Now:
+///
+/// - keys present only in the account survive;
+/// - keys owned elsewhere are left alone and reported when they differ;
+/// - `cleanupPeriodDays` is only ever raised;
+/// - the write is a `jsonedit::patch`: locked and atomic;
+/// - the first resync keeps the original as `<file>.bak`, which is never
+///   overwritten afterwards; later ones keep timestamped copies.
 pub fn resync_settings(accs: &[Account]) -> std::io::Result<FixResult> {
     let mut res = FixResult::default();
     let shared = shared_dir();
@@ -329,25 +384,74 @@ pub fn resync_settings(accs: &[Account]) -> std::io::Result<FixResult> {
             }
         };
         for f in SEED_FILES {
-            let src = shared.join(f);
-            if !file_exists(&src) {
+            let src_path = shared.join(f);
+            if !file_exists(&src_path) {
                 continue;
             }
-            let b = fs::read(&src)?;
-            let dst = cd.join(f);
-            // Per-account settings may have diverged on purpose (model, plugins,
-            // effort…): skip identical files, back up anything replaced.
-            if let Ok(old) = fs::read(&dst) {
-                if old == b {
+            let src = match jsonedit::read_obj(&src_path) {
+                Ok(o) => o,
+                Err(e) => {
+                    res.skipped.push(format!("shared {f}: unreadable, nothing propagated from it: {e}"));
                     continue;
                 }
-                fs::write(dst.with_extension("json.bak"), &old)?;
+            };
+            let dst = cd.join(f);
+            let mut outcome: Option<(Vec<String>, Vec<String>, String)> = None;
+            let patched = jsonedit::patch(&dst, true, |obj| {
+                let (set, left) = resync_plan(f, &src, obj);
+                let mut kept = String::new();
+                if !set.is_empty() {
+                    kept = keep_original(&dst)?;
+                    for (k, v) in &set {
+                        obj.insert(k.clone(), v.clone());
+                    }
+                }
+                outcome = Some((set.keys().cloned().collect(), left, kept));
+                Ok(())
+            });
+            match (patched, outcome) {
+                (Err(e), _) => res.skipped.push(format!("account-{}/{f}: not resynced: {e}", a.id)),
+                (Ok(()), Some((set, left, kept))) => {
+                    if !set.is_empty() {
+                        res.created.push(format!("account-{}/{f} ← shared: {}{kept}", a.id, set.join(", ")));
+                    }
+                    if !left.is_empty() {
+                        res.skipped.push(format!(
+                            "account-{}/{f}: left alone (owned by another command, or would lower retention): {}",
+                            a.id,
+                            left.join(", ")
+                        ));
+                    }
+                }
+                (Ok(()), None) => {}
             }
-            fs::write(&dst, &b)?;
-            res.created.push(format!("account-{}/{f} ← shared (previous kept as {f}.bak)", a.id));
         }
     }
     Ok(res)
+}
+
+/// Back up `path` before a resync changes it. The FIRST backup is `<file>.bak`
+/// and is never overwritten again — it is the original, which a fixed `.bak`
+/// rewritten on every pass used to lose on the second one. Later passes keep
+/// timestamped copies instead. Returns the note for the report.
+fn keep_original(path: &Path) -> std::io::Result<String> {
+    let bak = {
+        let mut n = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+        n.push(".bak");
+        path.with_file_name(n)
+    };
+    match fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e),
+        Ok(old) if !bak.exists() => {
+            crate::atomic::write(&bak, &old)?;
+            Ok(format!(" (original kept as {})", bak.display()))
+        }
+        Ok(_) => match crate::atomic::backup(path, "houston-resync", 10)? {
+            Some(p) => Ok(format!(" (previous kept as {})", p.display())),
+            None => Ok(String::new()),
+        },
+    }
 }
 
 /// Audit every existing account's data-dir links and repair what it can
@@ -855,5 +959,68 @@ mod tests {
         fs::write(d.join("late.md"), b"appeared mid-heal").unwrap();
         assert!(remove_empty_tree(&root.join("d")).is_err());
         assert!(d.join("late.md").exists(), "nothing is lost");
+    }
+
+    /// B8: resync used to REPLACE each account's settings.json with the shared
+    /// seed (plain fs::write, no lock), wiping keys other subsystems own and
+    /// able to lower cleanupPeriodDays; and its single `.bak` was rewritten on
+    /// the second pass, losing the original. Run twice, with the seed changing
+    /// in between, and check everything that must survive.
+    #[test]
+    fn resync_merges_keeps_owned_keys_never_lowers_retention_and_keeps_the_original() {
+        let _g = crate::TEST_ENV_LOCK.lock().unwrap();
+        let tmp = scratch();
+        let shared = tmp.join("shared");
+        fs::create_dir_all(&shared).unwrap();
+        std::env::set_var("HOUSTON_SHARED_DIR", &shared);
+
+        let cd = tmp.join("account-w");
+        fs::create_dir_all(&cd).unwrap();
+        let a = Account { id: "w".into(), config_dir: cd.to_string_lossy().into_owned(), ..Default::default() };
+        let original = r#"{"model":"sonnet","cleanupPeriodDays":1000,"statusLine":{"type":"command","command":"houston statusline"},
+            "hooks":{"Stop":[]},"enabledPlugins":{"fmt@m":true},"permissions":{"allow":["Bash(ls)"]},"mine":1}"#;
+        fs::write(cd.join("settings.json"), original).unwrap();
+        // The seed disagrees on everything, including a LOWER retention.
+        fs::write(
+            shared.join("settings.json"),
+            r#"{"model":"opus","cleanupPeriodDays":30,"statusLine":{"type":"command","command":"other"},
+                "hooks":{},"enabledPlugins":{},"permissions":{"allow":[]},"effortLevel":"high"}"#,
+        )
+        .unwrap();
+
+        let r1 = resync_settings(std::slice::from_ref(&a)).unwrap();
+        let s = jsonedit::read_obj(&cd.join("settings.json")).unwrap();
+        assert_eq!(s["model"], "opus", "a plain key propagates");
+        assert_eq!(s["mine"], 1, "a key only the account has survives");
+        assert_eq!(s["cleanupPeriodDays"], 1000, "retention is never lowered");
+        assert_eq!(s["statusLine"]["command"], "houston statusline", "claude_settings owns it");
+        assert_eq!(s["hooks"]["Stop"], serde_json::json!([]), "hooks owns it");
+        assert_eq!(s["enabledPlugins"]["fmt@m"], true, "fleet owns it");
+        assert_eq!(s["permissions"]["allow"][0], "Bash(ls)", "policy owns it");
+        assert!(r1.created.iter().any(|l| l.contains("model")), "{:?}", r1.created);
+        assert!(r1.skipped.iter().any(|l| l.contains("cleanupPeriodDays")), "{:?}", r1.skipped);
+        let bak = cd.join("settings.json.bak");
+        assert_eq!(fs::read_to_string(&bak).unwrap(), original, "the original is kept");
+
+        // Second pass, same seed: nothing to do, nothing rewritten.
+        let r2 = resync_settings(std::slice::from_ref(&a)).unwrap();
+        assert!(r2.created.is_empty(), "{:?}", r2.created);
+
+        // Third pass with a changed seed (and a HIGHER retention): it applies,
+        // and the original .bak is still the original.
+        fs::write(shared.join("settings.json"), r#"{"model":"haiku","cleanupPeriodDays":2000}"#).unwrap();
+        resync_settings(std::slice::from_ref(&a)).unwrap();
+        let s = jsonedit::read_obj(&cd.join("settings.json")).unwrap();
+        assert_eq!(s["model"], "haiku");
+        assert_eq!(s["cleanupPeriodDays"], 2000, "raising retention is allowed");
+        assert_eq!(fs::read_to_string(&bak).unwrap(), original, "the .bak was overwritten");
+        let stamped = fs::read_dir(&cd)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".houston-resync-"))
+            .count();
+        assert_eq!(stamped, 1, "the later pass kept its own copy");
+
+        std::env::remove_var("HOUSTON_SHARED_DIR");
     }
 }

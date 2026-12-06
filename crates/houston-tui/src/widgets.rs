@@ -111,6 +111,9 @@ impl Widget for MissionsWidget {
         if world.scanning {
             return "Missions · scanning…".into();
         }
+        if world.scan_error.is_some() {
+            return format!("Missions · {} · scan failed", world.visible.len());
+        }
         let live = world.live.len();
         if live > 0 {
             format!("Missions · {} · {live} live", world.visible.len())
@@ -142,9 +145,7 @@ impl Widget for MissionsWidget {
                 None => (" ", p.fg),
             };
             let body_w = (area.width as usize).saturating_sub(1);
-            let label = if area.width < 60 { format!("{pin} {}", m.title) }
-                else { format!("{pin} {date}  {}", m.title) };
-            let text = clip(&label, body_w);
+            let text = mission_row(pin, &date, m, body_w);
             let style = if row == world.cursor {
                 if focused {
                     Style::new().fg(p.sel_fg).bg(p.sel_bg).add_modifier(Modifier::BOLD)
@@ -162,8 +163,12 @@ impl Widget for MissionsWidget {
             lines.push(Line::from(vec![mark, body]));
         }
         if world.visible.is_empty() {
-            let hint = if world.scanning { "scanning…" } else { "(no missions)" };
-            lines.push(Line::styled(hint, Style::new().fg(p.grey)));
+            let hint = match (&world.scan_error, world.scanning) {
+                (_, true) => "scanning…".to_string(),
+                (Some(e), false) => format!("scan failed: {e} · R retries"),
+                (None, false) => "(no missions)".to_string(),
+            };
+            lines.push(Line::styled(clip(&hint, area.width as usize), Style::new().fg(p.grey)));
         }
         frame.render_widget(Paragraph::new(lines), area);
     }
@@ -334,8 +339,8 @@ impl Widget for PreviewWidget {
             }
             lines.push(Line::default());
             lines.push(Line::styled(format!("▍ {head}"), sec));
-            for l in body.lines().take(12) {
-                lines.push(Line::styled(clip(l, w), val));
+            for l in wrap(body, w.min(MEASURE)).into_iter().take(12) {
+                lines.push(Line::styled(l, val));
             }
         }
 
@@ -475,6 +480,113 @@ impl Widget for MissingWidget {
     fn on_scroll(&mut self, _up: bool, _world: &mut World) {}
 }
 
+/// The widest a mission title gets before the extra columns start. Past it a
+/// wide pane would only push the folder and branch further from the title they
+/// describe; an ultrawide screen leaves the rest of the row empty instead.
+const TITLE_MAX: usize = 110;
+
+/// The reading measure for prose in the preview. A prompt laid across 230
+/// columns of an ultrawide pane is hard to follow back to the next line.
+const MEASURE: usize = 100;
+
+/// Word-wrap `text` to `w` cells, keeping its own line breaks. A word longer
+/// than a line (a path, a URL) is cut rather than overflowing.
+fn wrap(text: &str, w: usize) -> Vec<String> {
+    use houston_core::text::width;
+    let w = w.max(1);
+    let mut out = Vec::new();
+    for para in text.lines() {
+        let start = out.len();
+        let mut line = String::new();
+        for word in para.split(' ') {
+            let mut word = word.to_string();
+            loop {
+                let sep = usize::from(!line.is_empty());
+                if width(&line) + sep + width(&word) <= w {
+                    if sep == 1 {
+                        line.push(' ');
+                    }
+                    line.push_str(&word);
+                    break;
+                }
+                if !line.is_empty() {
+                    out.push(std::mem::take(&mut line));
+                    continue;
+                }
+                // The word alone is wider than the line: cut it at `w` cells.
+                // At least one char per cut, so a char wider than the whole line
+                // (a 2-cell emoji in a 1-cell pane) cannot loop forever.
+                let mut head = String::new();
+                for c in word.chars() {
+                    if !head.is_empty() && width(&head) + width(c.encode_utf8(&mut [0; 4])) > w {
+                        break;
+                    }
+                    head.push(c);
+                }
+                let taken = head.chars().count();
+                out.push(head);
+                word = word.chars().skip(taken).collect();
+                if word.is_empty() {
+                    break;
+                }
+            }
+        }
+        // A blank paragraph is kept as a blank line; a paragraph whose last word
+        // was cut to the end leaves nothing behind.
+        if !line.is_empty() || out.len() == start {
+            out.push(line);
+        }
+    }
+    out
+}
+
+/// `s` clipped to `w` cells and padded to exactly `w` (left- or right-aligned).
+fn cell(s: &str, w: usize, right: bool) -> String {
+    let c = clip(s, w);
+    let pad = " ".repeat(w.saturating_sub(houston_core::text::width(&c)));
+    if right { format!("{pad}{c}") } else { format!("{c}{pad}") }
+}
+
+/// One mission row's text for a body `w` cells wide, the live marker excluded.
+///
+/// Narrow: pin and title. From 60: the date. As the pane widens — which on an
+/// ultrawide monitor it does a lot — columns join in a fixed order: the folder
+/// the chat ran in, its git branch, then its size in messages and megabytes.
+/// Each appears only when it fits whole, so a row never shows half a column.
+fn mission_row(pin: &str, date: &str, m: &houston_core::model::Mission, w: usize) -> String {
+    if w < 59 {
+        return clip(&format!("{pin} {}", m.title), w);
+    }
+    let head = format!("{pin} {date}  ");
+    let folder = m.cwd.replace('\\', "/").trim_end_matches('/').rsplit('/').next().unwrap_or_default().to_string();
+    let branch = if m.git_branch.is_empty() { String::new() } else { format!("⎇ {}", m.git_branch) };
+    let msgs = match m.message_count() {
+        0 => String::new(),
+        n => format!("{n} msg"),
+    };
+    let size = format!("{:.1} MB", m.size_bytes as f64 / (1024.0 * 1024.0));
+    // (minimum body width for the column to appear, its width, text, right-aligned)
+    // Thresholds are for the PANE, which on a 300-column ultrawide with the
+    // fourth column is only ~100 wide: set much higher, the columns would only
+    // ever show on screens nobody has.
+    let optional = [
+        (80, 22, folder, false),
+        (105, 22, branch, false),
+        (125, 9, msgs, true),
+        (125, 8, size, true),
+    ];
+    let cols: Vec<_> = optional.into_iter().filter(|(from, ..)| w >= *from).collect();
+    let fixed: usize = houston_core::text::width(&head) + cols.iter().map(|(_, cw, ..)| cw + 2).sum::<usize>();
+    let title_w = w.saturating_sub(fixed).min(TITLE_MAX);
+    let mut out = head;
+    out.push_str(&cell(&m.title, title_w, false));
+    for (_, cw, text, right) in cols {
+        out.push_str("  ");
+        out.push_str(&cell(&text, cw, right));
+    }
+    out
+}
+
 /// Shorten a path to its last two segments (…/parent/leaf) — same rule as
 /// v1.2.1's preview.
 fn human_cwd(p: &str) -> String {
@@ -492,6 +604,66 @@ fn human_cwd(p: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mission() -> houston_core::model::Mission {
+        houston_core::model::Mission {
+            title: "fix the deploy".into(),
+            cwd: r"C:\Users\me\Github\houston".into(),
+            git_branch: "v2".into(),
+            user_msgs: 3,
+            assistant_msgs: 4,
+            size_bytes: 3 * 1024 * 1024 / 2,
+            ..Default::default()
+        }
+    }
+
+    /// Columns join as the pane widens, each only when it fits whole, and the
+    /// row is always exactly as wide as the pane (the highlight bar is the row).
+    #[test]
+    fn mission_rows_grow_columns_with_the_pane() {
+        let m = mission();
+        let row = |w| mission_row("★", "12-06", &m, w);
+        assert_eq!(row(40), "★ fix the deploy");
+        for w in [59, 79, 80, 104, 105, 124, 125, 300, 600] {
+            // "★ 12-06  " is 9 cells; each column is its width plus a 2-cell gap.
+            let cols: usize = [(80, 24), (105, 24), (125, 11), (125, 10)]
+                .iter()
+                .filter(|(from, _)| w >= *from)
+                .map(|(_, cells)| cells)
+                .sum();
+            let want = w.min(9 + cols + TITLE_MAX);
+            assert_eq!(houston_core::text::width(&row(w)), want, "width {w}: {:?}", row(w));
+        }
+        assert!(row(79).contains("12-06  fix the deploy") && !row(79).contains("houston"));
+        assert!(row(80).contains("houston") && !row(80).contains("⎇"));
+        assert!(row(105).contains("⎇ v2") && !row(105).contains("msg"));
+        assert!(row(125).contains("7 msg") && row(125).contains("1.5 MB"));
+        // Ultrawide: the title stops at TITLE_MAX, so the folder stays next to it.
+        let wide = row(600);
+        let gap = wide.find("houston").unwrap() - wide.find("fix the deploy").unwrap();
+        assert!(gap <= TITLE_MAX + 2, "folder pushed {gap} cells away from the title");
+    }
+
+    #[test]
+    fn wrap_keeps_breaks_fills_lines_and_cuts_long_words() {
+        assert_eq!(wrap("one two three", 7), ["one two", "three"]);
+        assert_eq!(wrap("a\nb", 10), ["a", "b"]);
+        assert_eq!(wrap("a\n\nb", 10), ["a", "", "b"], "a blank line in a prompt is kept");
+        assert_eq!(wrap("abcdefghij", 4), ["abcd", "efgh", "ij"]);
+        assert_eq!(wrap("go C:\\a\\very\\long\\path ok", 8), ["go", "C:\\a\\ver", "y\\long\\p", "ath ok"]);
+        // Every line fits, whatever the width.
+        for w in 1..20 {
+            for l in wrap("plan: refactor 🙂 the deploy pipeline", w) {
+                assert!(houston_core::text::width(&l) <= w.max(2), "{l:?} wider than {w}");
+            }
+        }
+    }
+
+    /// A char wider than the whole line must still make progress.
+    #[test]
+    fn wrap_terminates_on_a_char_wider_than_the_line() {
+        assert_eq!(wrap("🙂🙂", 1), ["🙂", "🙂"]);
+    }
 
     #[test]
     fn human_cwd_shortens_long_paths() {

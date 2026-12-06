@@ -21,6 +21,12 @@ pub fn repo() -> String {
 /// How long a "latest version" lookup is reused before re-querying.
 const CHECK_TTL_SECS: i64 = 24 * 3600;
 
+/// How long a FAILED lookup is remembered before the network is tried again.
+/// Without it, an offline machine (or a repo with no releases) paid the whole
+/// lookup timeout on every TUI start, because "nothing cached" always meant
+/// "ask again now".
+const CHECK_RETRY_SECS: i64 = 6 * 3600;
+
 /// Download size caps: a hijacked or misconfigured release must not be able to
 /// balloon memory via an unbounded read.
 const MAX_CHECKSUMS_BYTES: usize = 1 << 20; // a handful of lines
@@ -33,6 +39,13 @@ struct Cache {
     /// Unix seconds of the last successful fetch.
     #[serde(default)]
     ts: i64,
+    /// Unix seconds of the last FAILED fetch (0 = none since the last success).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    failed_ts: i64,
+}
+
+fn is_zero(n: &i64) -> bool {
+    *n == 0
 }
 
 fn cache_path() -> PathBuf {
@@ -56,20 +69,32 @@ pub fn notice(current: &str, timeout: Duration) -> Option<String> {
 /// The latest release tag, querying GitHub at most once per TTL and serving the
 /// cached value otherwise. Empty if never fetched and the lookup fails.
 fn cached_latest(timeout: Duration) -> String {
-    let mut c: Cache = std::fs::read(cache_path())
+    cached_latest_with(chrono::Utc::now().timestamp(), || fetch_latest(timeout))
+}
+
+/// `cached_latest` with the clock and the network injected.
+fn cached_latest_with(now: i64, fetch: impl FnOnce() -> Option<String>) -> String {
+    let c: Cache = std::fs::read(cache_path())
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
-    let now = chrono::Utc::now().timestamp();
     if !c.latest.is_empty() && now - c.ts < CHECK_TTL_SECS {
         return c.latest; // still fresh
     }
-    if let Some(tag) = fetch_latest(timeout) {
-        write_cache(&Cache { latest: tag.clone(), ts: now });
+    // Negative cache: a lookup that failed recently is not retried yet. A
+    // failure stamped in the future (clock moved back) does not count.
+    if c.failed_ts != 0 && (0..CHECK_RETRY_SECS).contains(&(now - c.failed_ts)) {
+        return c.latest;
+    }
+    if let Some(tag) = fetch() {
+        write_cache(&Cache { latest: tag.clone(), ts: now, failed_ts: 0 });
         return tag;
     }
-    // Network failed: fall back to whatever we had (possibly empty).
-    std::mem::take(&mut c.latest)
+    // Network failed: remember that, and fall back to whatever we had
+    // (possibly empty).
+    let latest = c.latest.clone();
+    write_cache(&Cache { failed_ts: now, ..c });
+    latest
 }
 
 /// The newest release tag, bypassing the cache. None if the lookup fails.
@@ -95,6 +120,9 @@ pub fn fetch_latest(timeout: Duration) -> Option<String> {
     }
 }
 
+/// Best effort: the cache only saves a network round trip. Written through the
+/// crate's one atomic writer, not a hand-rolled temp + rename whose temp name
+/// was only unique per process.
 fn write_cache(c: &Cache) {
     let Ok(b) = serde_json::to_vec(c) else { return };
     let p = cache_path();
@@ -103,10 +131,7 @@ fn write_cache(c: &Cache) {
             return;
         }
     }
-    let tmp = p.with_extension(format!("json.{}.tmp", std::process::id()));
-    if std::fs::write(&tmp, b).is_ok() && std::fs::rename(&tmp, &p).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    let _ = crate::atomic::write(&p, &b);
 }
 
 // ------------------------------------------------------------- versioning ---
@@ -571,13 +596,29 @@ pub fn swap(exe_path: &Path, new_bin: &[u8]) -> anyhow::Result<Option<PathBuf>> 
         let _ = std::fs::remove_file(&tmp);
         return Err(anyhow::anyhow!("could not move the in-use binary aside: {e}"));
     }
-    if let Err(e) = std::fs::rename(&tmp, exe_path) {
-        let _ = std::fs::rename(&old, exe_path); // rollback
+    if let Err(e) = crate::atomic::rename_retrying(&tmp, exe_path) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(e.into());
+        // Rollback. If even that fails there is NO binary at `exe_path`, and the
+        // only copy of the working one is the `.old-*` file: say exactly where,
+        // or the user is left with a missing executable and no idea why.
+        return Err(match crate::atomic::rename_retrying(&old, exe_path) {
+            Ok(()) => anyhow::anyhow!("could not install the new binary ({e}); the previous one was put back"),
+            Err(back) => rollback_failed(exe_path, &old, &e, &back),
+        });
     }
     // Still locked by another running houston? Leave it for cleanup_stale.
     Ok(std::fs::remove_file(&old).err().map(|_| old))
+}
+
+/// The error for the worst case of `swap`: the new binary did not go in and
+/// the old one could not be put back.
+fn rollback_failed(exe: &Path, old: &Path, install: &std::io::Error, back: &std::io::Error) -> anyhow::Error {
+    anyhow::anyhow!(
+        "could not install the new binary ({install}) and could not restore the previous one ({back}). \
+         The previous binary is at {} — rename it back to {} by hand.",
+        old.display(),
+        exe.display()
+    )
 }
 
 fn write_executable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -591,7 +632,10 @@ fn write_executable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut f = opts.open(path)?;
     f.write_all(bytes)?;
-    f.flush()
+    f.flush()?;
+    // On disk before it is renamed over the running binary: a crash after the
+    // rename must not leave an empty `houston.exe`.
+    f.sync_all()
 }
 
 /// Best-effort removal of binaries left aside by a previous Windows update once
@@ -885,6 +929,42 @@ mod tests {
                 "must fail on the trust chain, got: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn a_failed_version_check_is_not_retried_on_every_start() {
+        let _g = crate::TEST_ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("HOUSTON_HOME", tmp.path()) };
+
+        let mut calls = 0;
+        assert_eq!(cached_latest_with(1_000, || { calls += 1; None }), "");
+        // Within the retry window the network is not touched again.
+        assert_eq!(cached_latest_with(1_000 + 60, || { calls += 1; None }), "");
+        assert_eq!(cached_latest_with(1_000 + CHECK_RETRY_SECS - 1, || { calls += 1; None }), "");
+        let once = calls;
+        // After it, it is.
+        let v = cached_latest_with(1_000 + CHECK_RETRY_SECS, || { calls += 1; Some("v9.9.9".into()) });
+        // A success is served from the cache, and a later failure keeps it.
+        let later = 1_000 + CHECK_RETRY_SECS + CHECK_TTL_SECS;
+        let kept = cached_latest_with(later, || None);
+        let neg = cached_latest_with(later + 1, || panic!("negative-cached"));
+
+        unsafe { std::env::remove_var("HOUSTON_HOME") };
+        assert_eq!(once, 1, "an offline machine paid the lookup timeout on every start");
+        assert_eq!((v.as_str(), calls), ("v9.9.9", 2));
+        assert_eq!(kept, "v9.9.9", "a failure keeps the last known tag");
+        assert_eq!(neg, "v9.9.9");
+    }
+
+    #[test]
+    fn a_failed_rollback_says_where_the_old_binary_is() {
+        let exe = Path::new("C:/bin/houston.exe");
+        let old = Path::new("C:/bin/houston.exe.old-123");
+        let e = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let msg = rollback_failed(exe, old, &e, &e).to_string();
+        assert!(msg.contains("houston.exe.old-123"), "{msg}");
+        assert!(msg.contains("rename it back"), "{msg}");
     }
 
     #[test]

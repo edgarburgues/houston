@@ -4,10 +4,18 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
+[features]
+# The Agentic OS (`os` module): personal for now. Off by default, so the public
+# tree — which does not carry `src/os/` — builds and tests exactly as it is.
+# `install-local.ps1` builds the daily binary with it on.
+agentic-os = []
+
 [dependencies]
 anyhow.workspace = true
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+# preserve_order: jsonedit rewrites files Claude owns and must keep their key
+# order (unifies across the workspace: every serde_json::Map is an IndexMap).
+serde_json = { version = "1", features = ["raw_value", "preserve_order"] }
 chrono = { version = "0.4", default-features = false, features = ["std", "serde", "clock"] }
 ureq = "2"
 # Self-update verifies the downloaded binary against the release checksums, and

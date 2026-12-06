@@ -101,6 +101,9 @@ fn a_hung_start_cannot_block_a_request_larger_than_the_pipe() {
       (func $start (loop $forever br $forever)) (start $start)
     )"#;
     let (host, _dir) = host_for(start_loop, Duration::from_millis(400));
+    // A start function is guest code that runs at instantiation, so it is
+    // bounded by the STARTUP budget; shorten it so the test stays quick.
+    let host = host.with_startup_timeout(Duration::from_millis(400));
     let call = api::Call::Render {
         req: api::RenderRequest {
             settings: serde_json::json!({"large": "x".repeat(2 << 20)}),
@@ -124,6 +127,142 @@ fn dropping_the_host_reaps_its_child() {
     // finish the kill+reap before looking.
     std::thread::sleep(Duration::from_millis(300));
     assert!(!pid_is_live(pid), "pid {pid} outlived its host");
+}
+
+/// Pack a reply pointer and length the way `houston_call` returns them.
+fn packed(off: u64, len: usize) -> u64 {
+    (off << 32) | len as u64
+}
+
+/// Hex-escape bytes for a WAT data segment.
+fn wat_bytes(s: &str) -> String {
+    s.bytes().map(|b| format!("\\{b:02x}")).collect()
+}
+
+/// A guest that asks for 256 MiB more memory and reports whether it got it.
+/// Without store limits `memory.grow` succeeds (wasmtime allows up to 4 GiB),
+/// and the guest is free to touch all of it within one call's timeout. 256 MiB
+/// is deliberately under the child's job-object ceiling, so this exercises the
+/// store limits and not the backstop behind them.
+#[test]
+fn a_memory_bomb_is_refused_its_memory() {
+    let (grew, refused) = (r#"{"title":"grew"}"#, r#"{"title":"refused"}"#);
+    let wat = format!(
+        r#"(module
+  (memory (export "memory") 1)
+  (data (i32.const 1024) "{g}")
+  (data (i32.const 2048) "{r}")
+  (func (export "houston_alloc") (param i32) (result i32) (i32.const 8192))
+  (func (export "houston_call") (param i32) (param i32) (result i64)
+    (if (result i64) (i32.eq (memory.grow (i32.const 4096)) (i32.const -1))
+      (then (i64.const {pr}))
+      (else (i64.const {pg})))))"#,
+        g = wat_bytes(grew),
+        r = wat_bytes(refused),
+        pg = packed(1024, grew.len()),
+        pr = packed(2048, refused.len()),
+    );
+    let (host, _dir) = host_for(&wat, Duration::from_secs(10));
+    let r = host.call(&render()).expect("the guest answers either way");
+    assert_eq!(r.title.as_deref(), Some("refused"), "a guest must not get 256 MiB of memory");
+    assert!(host.is_running(), "a refused grow is not a crash");
+
+    // And a module that DECLARES more than the cap cannot even start.
+    let (big, _d2) = host_for(
+        r#"(module (memory (export "memory") 2000)
+  (func (export "houston_alloc") (param i32) (result i32) (i32.const 0))
+  (func (export "houston_call") (param i32) (param i32) (result i64) (i64.const 0)))"#,
+        Duration::from_secs(10),
+    );
+    assert!(big.call(&render()).is_err(), "125 MiB of initial memory is over the 64 MiB cap");
+    assert!(!big.is_running());
+}
+
+/// `{"error": ...}` is the guest failing ONE call; the child is healthy. It used
+/// to be killed and respawned like a hung one, which threw away the plugin's
+/// state on every error (and contradicted serve_stdio's own doc comment).
+#[test]
+fn a_guest_error_does_not_cost_a_respawn() {
+    let ok = r#"{"title":"second call"}"#;
+    // Traps on its FIRST call only. A respawned child starts the count again
+    // and traps again, so the second call succeeds only in the same process.
+    let wat = format!(
+        r#"(module
+  (memory (export "memory") 1)
+  (global $n (mut i32) (i32.const 0))
+  (data (i32.const 1024) "{d}")
+  (func (export "houston_alloc") (param i32) (result i32) (i32.const 8192))
+  (func (export "houston_call") (param i32) (param i32) (result i64)
+    global.get $n i32.const 1 i32.add global.set $n
+    (if (i32.eq (global.get $n) (i32.const 1)) (then unreachable))
+    (i64.const {p})))"#,
+        d = wat_bytes(ok),
+        p = packed(1024, ok.len()),
+    );
+    let (host, _dir) = host_for(&wat, Duration::from_secs(10));
+    let err = host.call(&render()).expect_err("the first call traps");
+    assert!(format!("{err:#}").contains("trapped"), "the guest's own error comes back: {err:#}");
+    let pid = host.pid().expect("the child survives a guest error");
+    let r = host.call(&render()).expect("same child, state intact, second call answers");
+    assert_eq!(r.title.as_deref(), Some("second call"));
+    assert_eq!(host.pid(), Some(pid), "no respawn after a guest error");
+}
+
+/// A reply over the 4 MiB cap is refused in the PARENT without reading it all,
+/// and the child that produced it is dropped.
+#[test]
+fn an_oversized_reply_is_refused_not_buffered() {
+    const N: usize = 5 << 20; // 5 MiB of 'x' inside a title
+    let wat = format!(
+        r#"(module
+  (memory (export "memory") 100)
+  (data (i32.const 0) "{head}")
+  (func (export "houston_alloc") (param i32) (result i32) (i32.const 6000000))
+  (func (export "houston_call") (param i32) (param i32) (result i64)
+    (memory.fill (i32.const 10) (i32.const 120) (i32.const {N}))
+    (i32.store16 (i32.const {tail}) (i32.const 0x7d22))
+    (i64.const {p})))"#,
+        head = wat_bytes(r#"{"title":""#),
+        tail = 10 + N,
+        p = packed(0, 10 + N + 2),
+    );
+    let (host, _dir) = host_for(&wat, Duration::from_secs(20));
+    let err = host.call(&render()).expect_err("a 5 MiB reply must not be accepted");
+    assert!(err.to_string().contains("exceeds"), "says why: {err:#}");
+    assert!(!host.is_running(), "a child that broke the protocol is dropped");
+}
+
+/// Compiling the module is the host's work, not the guest's, and it grows with
+/// the module. Charged to the first call's timeout, a big enough plugin was
+/// killed before it ever answered, then recompiled and killed again on every
+/// call. Startup now has its own budget, marked by a ready line.
+#[test]
+fn compiling_a_big_module_does_not_eat_the_first_call_timeout() {
+    let reply = r#"{"title":"big"}"#;
+    let mut funcs = String::new();
+    for i in 0..1500 {
+        funcs.push_str(&format!(
+            "  (func $f{i} (param i32) (result i32) local.get 0 i32.const {i} i32.mul i32.const 7 i32.xor i32.const 3 i32.rotl)\n"
+        ));
+    }
+    let wat = format!(
+        r#"(module
+  (memory (export "memory") 1)
+  (data (i32.const 1024) "{d}")
+{funcs}
+  (func (export "houston_alloc") (param i32) (result i32) (i32.const 8192))
+  (func (export "houston_call") (param i32) (param i32) (result i64) (i64.const {p})))"#,
+        d = wat_bytes(reply),
+        p = packed(1024, reply.len()),
+    );
+    let (host, _dir) = host_for(&wat, Duration::from_millis(150));
+    let t = Instant::now();
+    let r = host.call(&render()).expect("startup has its own budget; the call itself is instant");
+    let first = t.elapsed();
+    assert_eq!(r.title.as_deref(), Some("big"));
+    // Prove the test means something: startup really took longer than the
+    // call timeout, so with the old accounting this call would have failed.
+    assert!(first > Duration::from_millis(150), "the module compiled too fast to prove anything: {first:?}");
 }
 
 /// Whether a pid is still a running process (best effort, per platform).

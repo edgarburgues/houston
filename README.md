@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/houston.svg" width="160" alt="Houston logo"></p>
+
 # Houston
 
 A terminal session manager for Claude Code, written in Rust. Browse and resume
@@ -71,9 +73,19 @@ runtime is not supported in Rust.
 ## Interface
 
 Use arrows or `j/k` to navigate, `Enter` to resume, `?` for shortcuts, `:` for
-the command palette, `o` for launch options, and `0` for settings. Mouse focus,
-scrolling and border resizing are supported. A running-session warning offers
-resume/fork choices before attaching to an already open conversation.
+the command palette, `o` for launch options, and `0` for settings. A
+running-session warning offers resume/fork choices before attaching to an
+already open conversation.
+
+**Everything works with the mouse too.** Click a pane to focus it and a row to
+select it; double-click a chat to resume it or an account to launch it. The
+wheel scrolls the pane under the pointer. Drag a border to resize; double-click
+a pane's title bar to maximize it (F10) and again to restore. Right-click
+anywhere in a pane for its actions — on a chat: resume, launch options, pin,
+archive, export. The footer's hints, the tabs, every entry of the palette and of
+the `?` help, the choices of the running-session warning and the fields of the
+launch options are all clickable, and a click outside any of those boxes
+closes it. Each click does exactly what the equivalent key does.
 
 The interface adapts to the terminal's character grid and each panel's minimum
 usable size. It keeps the configured splits when they fit, then shows two related
@@ -85,11 +97,29 @@ long edits in options, settings and the command palette keep their suffix and
 caret visible without changing the value. Unicode clipping preserves grapheme
 clusters. Font size and DPI scaling are controlled by your terminal emulator;
 very small grids necessarily show less content. The renderer is tested from
-0×0 through 344×90 and 60×120 cells.
+0×0 through 344×90 and 60×120 cells, and at ultrawide sizes up to 1000 columns.
+
+**Ultrawide monitors.** The basics layout adds a fourth column — your accounts
+and their quota — once the terminal is 260 columns wide, and drops it again
+below that, so a normal screen keeps the classic three columns. The mission
+list grows columns with its width (folder, git branch, messages, size), titles
+stop at a readable width instead of pushing those columns to the far edge, and
+the preview wraps prompts at 100 columns.
 
 The layout, per-panel settings and theme live in `config-v2.json`. Built-in
-panels include missions, filters, preview, quota, git, settings and `probe`.
-A probe can read a file or run an explicitly configured argv in the background.
+panels include missions, filters, preview, quota, git, accounts, settings and
+`probe`. A probe can read a file or run an explicitly configured argv in the
+background. Any child of a split can carry `"showFrom": N` to appear only when
+the split is at least `N` cells long (columns for a `row`, rows for a `col`);
+below that it takes no space and its siblings share it:
+
+```json
+{ "size": "48", "showFrom": 260, "type": "pane", "widget": "basics:accounts" }
+```
+
+An existing `config-v2.json` keeps the layout it has; `reset layout` from the
+`:` palette switches a tab to the current default (and drops that tab's
+per-panel settings, which the status line says).
 
 ## Development and verification
 

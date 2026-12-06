@@ -44,12 +44,83 @@ pub struct Probe {
     pub reset7: Option<DateTime<Utc>>,
     pub pressure: f64,
     pub ok: bool,
+    /// The failure in words, for people. Empty on success.
     pub err: String,
+    /// The failure, typed, for code: what decides whether a login fixes it.
+    pub failure: Option<ProbeFailure>,
 }
 
-enum ProbeErr {
+/// Why one account's probe failed. Typed because the remedy depends on it and
+/// prose drifts: a rejected refresh token needs a login, an offline laptop
+/// needs nothing, and the old string matching told both to log in again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeFailure {
+    /// No credential file / no access token.
+    NotLoggedIn,
+    /// The account has no config dir to hold a credential.
+    NoConfigDir,
+    /// Expired, and nothing to renew it with.
+    NoRefreshToken,
+    /// The token endpoint refused the refresh token (and nobody had rotated it
+    /// under us). Only a login fixes this.
+    RefreshRejected(String),
+    /// The usage endpoint keeps refusing the access token after a refresh.
+    TokenRejected,
+    /// A refresh succeeded but the rotated token could not be saved: the old
+    /// one is spent server-side, so the account is stranded until a login.
+    Unsaved(String),
+    /// Another process held the credential lock for too long.
+    Busy(String),
+    /// The refresh failed for a reason that is not the token's fault
+    /// (network, 5xx, 429, an unreadable answer). Retrying later is the fix.
+    RefreshFailed(String),
+    /// The usage request itself failed (network, HTTP status, bad JSON).
+    Usage(String),
+}
+
+impl ProbeFailure {
+    /// Whether a login is what fixes this — exactly, by variant.
+    pub fn needs_login(&self) -> bool {
+        matches!(
+            self,
+            ProbeFailure::NotLoggedIn
+                | ProbeFailure::NoRefreshToken
+                | ProbeFailure::RefreshRejected(_)
+                | ProbeFailure::TokenRejected
+                | ProbeFailure::Unsaved(_)
+        )
+    }
+
+    /// The sentence shown to the user. Every failure a login fixes names the
+    /// command, and carries one of `NEEDS_LOGIN_MARKERS`, so a cache entry read
+    /// by an older binary still classifies the same way.
+    pub fn message(&self, id: &str) -> String {
+        match self {
+            ProbeFailure::NotLoggedIn => "no credential (account not logged in)".into(),
+            ProbeFailure::NoConfigDir => "account has no config dir".into(),
+            ProbeFailure::NoRefreshToken => format!("token expired and no refresh token — re-login: houston run -a {id}"),
+            ProbeFailure::RefreshRejected(e) => format!("refresh rejected (re-login: houston run -a {id}): {e}"),
+            ProbeFailure::TokenRejected => format!("unauthorized (re-login: houston run -a {id})"),
+            ProbeFailure::Unsaved(m) => m.clone(),
+            ProbeFailure::Busy(e) => format!("credential busy in another process: {e}"),
+            ProbeFailure::RefreshFailed(e) => format!("could not refresh the token, will retry: {e}"),
+            ProbeFailure::Usage(e) => e.clone(),
+        }
+    }
+
+    fn from_refresh(e: oauth::RefreshError) -> Self {
+        if e.is_rejected() {
+            ProbeFailure::RefreshRejected(e.to_string())
+        } else {
+            ProbeFailure::RefreshFailed(e.to_string())
+        }
+    }
+}
+
+/// How the usage request itself failed.
+enum UsageErr {
     Unauthorized,
-    Msg(String),
+    Other(String),
 }
 
 struct Windows {
@@ -59,12 +130,27 @@ struct Windows {
     r7: Option<DateTime<Utc>>,
 }
 
+/// Where a probe talks to. A struct so tests can point both endpoints at a
+/// local server, and shorten how long an `invalid_grant` waits for a rotated
+/// credential to land.
+struct Endpoints<'a> {
+    usage: &'a str,
+    token: &'a str,
+    settle: Duration,
+}
+
+/// How long, after an `invalid_grant`, the credential file is watched for the
+/// token another client (Claude Code) rotated a moment earlier.
+const ROTATION_SETTLE: Duration = Duration::from_secs(1);
+
+const LIVE: Endpoints<'static> = Endpoints { usage: USAGE_URL, token: oauth::TOKEN_URL, settle: ROTATION_SETTLE };
+
 /// Query usage for a single token. An empty token fails fast.
-fn probe_token(token: &str, timeout: Duration) -> Result<Windows, ProbeErr> {
+fn probe_token(url: &str, token: &str, timeout: Duration) -> Result<Windows, UsageErr> {
     if token.is_empty() {
-        return Err(ProbeErr::Msg("no credential (account not logged in)".into()));
+        return Err(UsageErr::Other("no credential (account not logged in)".into()));
     }
-    let resp = ureq::get(USAGE_URL)
+    let resp = ureq::get(url)
         .timeout(timeout)
         .set("Authorization", &format!("Bearer {token}"))
         .set("anthropic-beta", USAGE_BETA)
@@ -72,12 +158,12 @@ fn probe_token(token: &str, timeout: Duration) -> Result<Windows, ProbeErr> {
         .call();
     let resp = match resp {
         Ok(r) => r,
-        Err(ureq::Error::Status(401, _)) => return Err(ProbeErr::Unauthorized),
-        Err(ureq::Error::Status(code, _)) => return Err(ProbeErr::Msg(format!("usage HTTP {code}"))),
-        Err(e) => return Err(ProbeErr::Msg(format!("usage request failed: {e}"))),
+        Err(ureq::Error::Status(401, _)) => return Err(UsageErr::Unauthorized),
+        Err(ureq::Error::Status(code, _)) => return Err(UsageErr::Other(format!("usage HTTP {code}"))),
+        Err(e) => return Err(UsageErr::Other(format!("usage request failed: {e}"))),
     };
-    let text = resp.into_string().map_err(|e| ProbeErr::Msg(format!("reading usage: {e}")))?;
-    parse_usage(&text).map_err(ProbeErr::Msg)
+    let text = resp.into_string().map_err(|e| UsageErr::Other(format!("reading usage: {e}")))?;
+    parse_usage(&text).map_err(UsageErr::Other)
 }
 
 /// Decode the usage endpoint's JSON into the two windows.
@@ -167,36 +253,82 @@ fn expired_ms(ms: i64, now: DateTime<Utc>) -> bool {
 /// across processes by the per-account lock, re-reading the credential under
 /// the lock so a token another process just minted is reused instead of
 /// burning the rotating refresh token again.
-fn refresh_and_save(a: &Account, stale: &str, timeout: Duration, now: DateTime<Utc>) -> Result<String, String> {
-    let lock_path = a.lock_path().ok_or_else(|| "account has no config dir".to_string())?;
-    let _lk = flock::acquire(&lock_path, REFRESH_LOCK_WAIT)
-        .map_err(|e| format!("credential busy in another process: {e}"))?;
-    if let Some(c) = a.credential() {
-        if !c.access_token.is_empty() && c.access_token != stale && !expired_ms(c.expires_at, now) {
-            return Ok(c.access_token); // freshly refreshed elsewhere: reuse
+///
+/// Claude Code does NOT take Houston's lock, so it can spend the same refresh
+/// token a moment before Houston does; Houston then gets `invalid_grant` for a
+/// token that was valid when it read it. That is not a reason to ask for a
+/// login: the credential file is re-read (briefly polled, since Claude's write
+/// can land just after the rejection) and whatever Claude rotated is adopted.
+fn refresh_and_save(
+    a: &Account,
+    stale: &str,
+    timeout: Duration,
+    now: DateTime<Utc>,
+    ep: &Endpoints,
+) -> Result<String, ProbeFailure> {
+    let lock_path = a.lock_path().ok_or(ProbeFailure::NoConfigDir)?;
+    let _lk = flock::acquire(&lock_path, REFRESH_LOCK_WAIT).map_err(|e| ProbeFailure::Busy(e.to_string()))?;
+    let c = a.credential().ok_or(ProbeFailure::NotLoggedIn)?;
+    if let Some(t) = fresh_other_than(&c, stale, now) {
+        return Ok(t); // freshly refreshed elsewhere: reuse
+    }
+    if c.refresh_token.is_empty() {
+        return Err(ProbeFailure::NoRefreshToken);
+    }
+    let t = match oauth::refresh_at(ep.token, &c.refresh_token, timeout) {
+        Ok(t) => t,
+        Err(e) if e.is_invalid_grant() => match rotated_meanwhile(a, &c.refresh_token, stale, now, ep.settle) {
+            Some(Rotated::Access(t)) => return Ok(t),
+            Some(Rotated::Refresh(r)) => oauth::refresh_at(ep.token, &r, timeout).map_err(ProbeFailure::from_refresh)?,
+            None => return Err(ProbeFailure::from_refresh(e)),
+        },
+        Err(e) => return Err(ProbeFailure::from_refresh(e)),
+    };
+    persist_tokens(a, &t).map_err(ProbeFailure::Unsaved)?;
+    Ok(t.access_token)
+}
+
+/// The credential's access token, if it is a different one from `stale` and
+/// still valid — i.e. somebody else already renewed it.
+fn fresh_other_than(c: &crate::accounts::Credential, stale: &str, now: DateTime<Utc>) -> Option<String> {
+    (!c.access_token.is_empty() && c.access_token != stale && !expired_ms(c.expires_at, now))
+        .then(|| c.access_token.clone())
+}
+
+/// What another client left in the credential file after rotating it.
+enum Rotated {
+    /// A valid access token: use it, no refresh needed.
+    Access(String),
+    /// Only a new refresh token (its access token is already stale): spend it.
+    Refresh(String),
+}
+
+/// Watch the credential file for up to `settle` for a refresh token other than
+/// the one that was just rejected.
+fn rotated_meanwhile(a: &Account, used: &str, stale: &str, now: DateTime<Utc>, settle: Duration) -> Option<Rotated> {
+    let deadline = std::time::Instant::now() + settle;
+    loop {
+        if let Some(c) = a.credential() {
+            if !c.refresh_token.is_empty() && c.refresh_token != used {
+                return Some(match fresh_other_than(&c, stale, now) {
+                    Some(t) => Rotated::Access(t),
+                    None => Rotated::Refresh(c.refresh_token),
+                });
+            }
         }
-        if c.refresh_token.is_empty() {
-            return Err(format!("token expired and no refresh token — re-login: houston run -a {}", a.id));
+        if std::time::Instant::now() >= deadline {
+            return None;
         }
-        let t = oauth::refresh(&c.refresh_token, timeout)
-            .map_err(|e| format!("refresh rejected (re-login: houston run -a {}): {e}", a.id))?;
-        persist_tokens(a, &t)?;
-        Ok(t.access_token)
-    } else {
-        Err("no credential (account not logged in)".into())
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
-/// The phrases that mean "a login fixes this", and the only things
-/// `Usage::needs_login` matches on.
+/// The phrases that mean "a login fixes this".
 ///
-/// A named constant because the classification is by prose and the spellings
-/// drifted. `persist_tokens` wrote "needs a fresh login" — the gravest failure
-/// in this module, since the refresh token is already spent server-side — and
-/// that was the one message `needs_login` did not recognise, so the status line
-/// never offered the login its own error text was asking for.
-///
-/// Any new message here that a login would fix has to carry one of these.
+/// Classification is by `ProbeFailure` now; these remain the fallback for a
+/// reading whose type is unknown — a cache entry written by an older Houston,
+/// or a `Usage` built by hand. `ProbeFailure::message` writes one of them into
+/// every failure a login fixes, so both paths agree.
 const NEEDS_LOGIN_MARKERS: [&str; 2] = ["re-login", "not logged in"];
 
 /// How many times to try writing a freshly refreshed credential.
@@ -237,34 +369,12 @@ fn persist_tokens(a: &Account, t: &oauth::Tokens) -> Result<(), String> {
 /// Fetch one account's usage, transparently refreshing an expired/rejected
 /// access token so idle accounts keep reporting real usage between logins.
 fn probe_account(a: &Account, timeout: Duration, now: DateTime<Utc>) -> Probe {
+    probe_account_at(a, timeout, now, &LIVE)
+}
+
+fn probe_account_at(a: &Account, timeout: Duration, now: DateTime<Utc>, ep: &Endpoints) -> Probe {
     let mut p = Probe { account: a.clone(), ..Default::default() };
-    let Some(c) = a.credential() else {
-        p.err = "no credential (account not logged in)".into();
-        return p;
-    };
-    let mut token = c.access_token.clone();
-    let mut refreshed = false;
-    if expired_ms(c.expires_at, now) {
-        match refresh_and_save(a, &c.access_token, timeout, now) {
-            Ok(t) => {
-                token = t;
-                refreshed = true;
-            }
-            Err(e) => {
-                p.err = e;
-                return p;
-            }
-        }
-    }
-    let mut result = probe_token(&token, timeout);
-    if matches!(result, Err(ProbeErr::Unauthorized)) && !refreshed {
-        // expiresAt said valid but the endpoint rejects it (rotated/revoked):
-        // one refresh (reusing an externally refreshed token) then retry.
-        if let Ok(t) = refresh_and_save(a, &token, timeout, now) {
-            result = probe_token(&t, timeout);
-        }
-    }
-    match result {
+    match probe_windows(a, timeout, now, ep) {
         Ok(w) => {
             p.pressure = weighted_pressure(&w, now);
             p.u5 = w.u5;
@@ -273,10 +383,39 @@ fn probe_account(a: &Account, timeout: Duration, now: DateTime<Utc>) -> Probe {
             p.reset7 = w.r7;
             p.ok = true;
         }
-        Err(ProbeErr::Unauthorized) => p.err = "unauthorized (re-login)".into(),
-        Err(ProbeErr::Msg(m)) => p.err = m,
+        Err(f) => {
+            p.err = f.message(&a.id);
+            p.failure = Some(f);
+        }
     }
     p
+}
+
+fn probe_windows(a: &Account, timeout: Duration, now: DateTime<Utc>, ep: &Endpoints) -> Result<Windows, ProbeFailure> {
+    let c = a.credential().ok_or(ProbeFailure::NotLoggedIn)?;
+    let mut token = c.access_token.clone();
+    let mut refreshed = false;
+    if expired_ms(c.expires_at, now) {
+        token = refresh_and_save(a, &c.access_token, timeout, now, ep)?;
+        refreshed = true;
+    }
+    match probe_token(ep.usage, &token, timeout) {
+        Ok(w) => Ok(w),
+        // expiresAt said valid but the endpoint rejects it (rotated/revoked):
+        // one refresh (reusing an externally refreshed token) then retry. A
+        // refresh that FAILS reports its own reason — the old code dropped it
+        // and said "unauthorized (re-login)" even for a network error.
+        Err(UsageErr::Unauthorized) if !refreshed => {
+            let t = refresh_and_save(a, &token, timeout, now, ep)?;
+            match probe_token(ep.usage, &t, timeout) {
+                Ok(w) => Ok(w),
+                Err(UsageErr::Unauthorized) => Err(ProbeFailure::TokenRejected),
+                Err(UsageErr::Other(m)) => Err(ProbeFailure::Usage(m)),
+            }
+        }
+        Err(UsageErr::Unauthorized) => Err(ProbeFailure::TokenRejected),
+        Err(UsageErr::Other(m)) => Err(ProbeFailure::Usage(m)),
+    }
 }
 
 /// Probe every account in parallel.
@@ -396,7 +535,7 @@ pub fn best_cached(accs: &[Account]) -> Option<Decision> {
 fn cached_probes(accs: &[Account], cache: &Cache, now: DateTime<Utc>) -> Vec<Probe> {
     accs.iter()
         .map(|a| {
-            let e = cache.get(&a.id).cloned().unwrap_or_default();
+            let e = rolled_over(cache.get(&a.id).cloned().unwrap_or_default(), now.timestamp());
             let w = Windows {
                 u5: e.u5,
                 u7: e.u7,
@@ -419,9 +558,28 @@ fn cached_probes(accs: &[Account], cache: &Cache, now: DateTime<Utc>) -> Vec<Pro
                     (true, true) => String::new(),
                     (false, true) => "no cached reading".into(),
                 },
+                failure: None,
             }
         })
         .collect()
+}
+
+/// A cached reading as it stands NOW: a window whose reset time has already
+/// passed has reset, so its utilization is 0 and its reset unknown.
+///
+/// Without this a cached 100 % kept an account out of the running long after
+/// its window had renewed — `best_cached` skipped accounts that were free,
+/// and the quota bars showed them full — until the next successful probe.
+fn rolled_over(mut e: CacheEntry, now: i64) -> CacheEntry {
+    if e.r5 != 0 && e.r5 <= now {
+        e.u5 = 0.0;
+        e.r5 = 0;
+    }
+    if e.r7 != 0 && e.r7 <= now {
+        e.u7 = 0.0;
+        e.r7 = 0;
+    }
+    e
 }
 
 fn usable_now(p: &Probe) -> bool {
@@ -441,10 +599,9 @@ fn pick_best(ok: &[&Probe]) -> Account {
 }
 
 fn lru_first(accs: &[Account]) -> Account {
-    accs.iter()
-        .min_by(|a, b| a.last_use.cmp(&b.last_use))
-        .cloned()
-        .unwrap_or_default()
+    // By time, not by string: `last_use` comes in two formats that do not sort
+    // against each other (see `Account::last_use_secs`).
+    accs.iter().min_by_key(|a| a.last_use_secs()).cloned().unwrap_or_default()
 }
 
 // --- cache for the statusline / quota widget (avoids a probe per render) -----
@@ -474,6 +631,11 @@ struct CacheEntry {
     /// second is the actionable one.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     err: String,
+    /// Whether `err` is a failure a login fixes, from the typed
+    /// `ProbeFailure`. `None` for entries written before it existed (and on
+    /// success), which fall back to the wording.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    login: Option<bool>,
     /// Unix seconds of the last probe ATTEMPT.
     ts: i64,
     /// Unix seconds of the last SUCCESSFUL probe.
@@ -506,6 +668,9 @@ pub struct Usage {
     /// is still true on a cached value, because a token rejected four minutes ago
     /// is news whether or not the percentage is still being shown.
     pub err: String,
+    /// Whether that failure is one a login fixes, as classified when it
+    /// happened. `None` = not known (an old cache entry, a hand-built value).
+    pub login: Option<bool>,
 }
 
 impl Usage {
@@ -513,11 +678,15 @@ impl Usage {
     /// network blip or an unknown error.
     ///
     /// One classifier, in core, so the status line and the TUI cannot disagree
-    /// about which accounts are asking for a login. It matches on the remedy
-    /// strings this crate itself writes (`re-login`, `not logged in`), which is
-    /// the one vocabulary that is ours rather than the endpoint's.
+    /// about which accounts are asking for a login. The answer is the typed
+    /// `ProbeFailure::needs_login` recorded with the failure; only a reading
+    /// with no type (written by an older Houston) falls back to the remedy
+    /// strings this crate writes (`re-login`, `not logged in`).
     pub fn needs_login(&self) -> bool {
-        NEEDS_LOGIN_MARKERS.iter().any(|m| self.err.contains(m))
+        match self.login {
+            Some(b) => b,
+            None => NEEDS_LOGIN_MARKERS.iter().any(|m| self.err.contains(m)),
+        }
     }
 }
 
@@ -661,6 +830,7 @@ fn merge_probe(prev: Option<&CacheEntry>, p: &Probe, now: i64) -> CacheEntry {
             // stale "unauthorized" would keep telling the user to re-login after
             // they already did.
             err: String::new(),
+            login: None,
             ts: now,
             good_ts: now,
             r5: p.reset5.map(|t| t.timestamp()).unwrap_or(0),
@@ -672,10 +842,15 @@ fn merge_probe(prev: Option<&CacheEntry>, p: &Probe, now: i64) -> CacheEntry {
             // Keep the reset times along with the value they belong to — and the
             // fresh failure alongside them, because the grace window hides the
             // problem from `ok` and this is the only place it survives.
-            return CacheEntry { ts: now, good_ts: good_ts(prev), err: p.err.clone(), ..prev.clone() };
+            return CacheEntry { ts: now, good_ts: good_ts(prev), err: p.err.clone(), login: failure_login(p), ..prev.clone() };
         }
     }
-    CacheEntry { ts: now, err: p.err.clone(), ..Default::default() }
+    CacheEntry { ts: now, err: p.err.clone(), login: failure_login(p), ..Default::default() }
+}
+
+/// The typed login verdict of a failed probe, when it has one.
+fn failure_login(p: &Probe) -> Option<bool> {
+    p.failure.as_ref().map(ProbeFailure::needs_login)
 }
 
 fn cache_path() -> std::path::PathBuf {
@@ -691,10 +866,10 @@ fn read_cache() -> Cache {
         .unwrap_or_default()
 }
 
-fn project(accs: &[Account], cache: &Cache) -> Vec<Usage> {
+fn project(accs: &[Account], cache: &Cache, now: i64) -> Vec<Usage> {
     accs.iter()
         .map(|a| {
-            let e = cache.get(&a.id).cloned().unwrap_or_default();
+            let e = rolled_over(cache.get(&a.id).cloned().unwrap_or_default(), now);
             Usage {
                 id: a.id.clone(),
                 u5: e.u5,
@@ -703,6 +878,7 @@ fn project(accs: &[Account], cache: &Cache) -> Vec<Usage> {
                 reset7: (e.r7 != 0).then_some(e.r7),
                 ok: e.ok,
                 err: e.err,
+                login: e.login,
             }
         })
         .collect()
@@ -731,7 +907,7 @@ fn stale_ids(accs: &[Account], cache: &Cache, ttl: Duration, now: i64) -> Vec<Ac
 /// A value may therefore be stale, which is the right trade: a slightly old
 /// percentage beats an empty line.
 pub fn read_utilization(accs: &[Account]) -> Vec<Usage> {
-    project(accs, &read_cache())
+    project(accs, &read_cache(), Utc::now().timestamp())
 }
 
 /// Whether any account's cached value has aged past `ttl`.
@@ -743,8 +919,48 @@ pub fn is_stale(accs: &[Account], ttl: Duration) -> bool {
 /// is the half that talks to the network, so only callers that can afford to
 /// wait (the background refresher, the TUI's off-thread refresh, `usage
 /// --refresh`) may call it.
-pub fn refresh(accs: &[Account], ttl: Duration, timeout: Duration) {
-    refresh_with(accs, ttl, |stale| probe_all(stale, timeout))
+pub fn refresh(accs: &[Account], ttl: Duration, timeout: Duration) -> RefreshOutcome {
+    refresh_with(accs, ttl, None, |stale| probe_all(stale, timeout))
+}
+
+/// How long a forced refresh waits for another refresher to finish.
+///
+/// Long enough for a routine refresh of every account to complete (probes run
+/// in parallel, each bounded by its timeout plus at most one token refresh),
+/// short enough that a wedged one cannot hold a hook for minutes.
+pub const FORCE_LOCK_WAIT: Duration = Duration::from_secs(30);
+
+/// Re-probe EVERY account now, regardless of how fresh the cache is — what the
+/// rate-limit hook and `houston-keepalive` need.
+///
+/// Unlike `refresh`, this WAITS (up to `FORCE_LOCK_WAIT`) for a refresher that
+/// already holds the cache lock and then probes anyway. Single-flighting it the
+/// way the statusline's refresh is meant a forced refresh that met a routine one
+/// did nothing at all and still exited 0 — the keepalive believed it had kept
+/// tokens alive that it never touched.
+pub fn force_refresh(accs: &[Account], timeout: Duration) -> RefreshOutcome {
+    refresh_with(accs, Duration::ZERO, Some(FORCE_LOCK_WAIT), |stale| probe_all(stale, timeout))
+}
+
+/// What a refresh did, so a caller (`usage --refresh`) can turn "nothing
+/// worked" into a non-zero exit instead of printing a stale table and
+/// reporting success.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshOutcome {
+    /// Every account's cached value was within its TTL: nothing to do.
+    Fresh,
+    /// Another process held the refresh lock (and, when forced, kept it past
+    /// the wait). Nothing was probed by this call.
+    Busy,
+    /// This call probed: how many succeeded and how many failed.
+    Probed { ok: usize, failed: usize },
+}
+
+impl RefreshOutcome {
+    /// Every probe this call made failed.
+    pub fn all_failed(self) -> bool {
+        matches!(self, RefreshOutcome::Probed { ok: 0, failed } if failed > 0)
+    }
 }
 
 /// `refresh` with the network step injected, so the read/probe/write ordering
@@ -764,11 +980,16 @@ pub fn refresh(accs: &[Account], ttl: Duration, timeout: Duration) {
 ///   floor — a `usage --refresh --force` from the rate-limit hook could be
 ///   erased by a routine refresh landing behind it, which is precisely the
 ///   case the forcing exists for.
-fn refresh_with(accs: &[Account], ttl: Duration, probe: impl FnOnce(&[Account]) -> Vec<Probe>) {
+fn refresh_with(
+    accs: &[Account],
+    ttl: Duration,
+    wait: Option<Duration>,
+    probe: impl FnOnce(&[Account]) -> Vec<Probe>,
+) -> RefreshOutcome {
     // Unlocked pre-check: nothing stale means nothing to do, and this is the
     // common case on a machine that renders a statusline every few hundred ms.
     if stale_ids(accs, &read_cache(), ttl, Utc::now().timestamp()).is_empty() {
-        return;
+        return RefreshOutcome::Fresh;
     }
     // Single-flight across PROCESSES: with several Claude sessions open every
     // one renders a statusline, and the moment the cache goes stale they'd
@@ -778,14 +999,21 @@ fn refresh_with(accs: &[Account], ttl: Duration, probe: impl FnOnce(&[Account]) 
     let path = cache_path();
     let _ = std::fs::create_dir_all(path.parent().unwrap_or(std::path::Path::new(".")));
     let lock_path = path.with_extension("json.lock");
-    let Some(_lk) = flock::try_acquire(&lock_path) else { return };
+    // A forced refresh waits its turn; a routine one leaves it to the holder.
+    let lock = match wait {
+        Some(w) => flock::acquire(&lock_path, w).ok(),
+        None => flock::try_acquire(&lock_path),
+    };
+    let Some(_lk) = lock else { return RefreshOutcome::Busy };
 
     let now = Utc::now().timestamp();
     let stale = stale_ids(accs, &read_cache(), ttl, now);
     if stale.is_empty() {
-        return;
+        return RefreshOutcome::Fresh;
     }
     let probes = probe(&stale);
+    let ok = probes.iter().filter(|p| p.ok).count();
+    let failed = probes.len() - ok;
 
     let mut cache = read_cache();
     for p in probes {
@@ -793,6 +1021,7 @@ fn refresh_with(accs: &[Account], ttl: Duration, probe: impl FnOnce(&[Account]) 
         cache.insert(p.account.id.clone(), merged);
     }
     write_cache(&cache);
+    RefreshOutcome::Probed { ok, failed }
 }
 
 // There is deliberately no `cached_utilization(accs, ttl, timeout)` here any
@@ -1132,7 +1361,7 @@ mod tests {
 
     #[test]
     fn overlay_replaces_what_was_reported_and_keeps_the_rest() {
-        let mut u = Usage { id: "a1".into(), u5: 10.0, u7: 99.0, reset5: Some(100), reset7: Some(200), ok: true, err: String::new() };
+        let mut u = Usage { id: "a1".into(), u5: 10.0, u7: 99.0, reset5: Some(100), reset7: Some(200), ok: true, ..Default::default() };
         u.overlay(&LiveWindows { u7: Some(100.0), reset7: Some(999), ..Default::default() });
         assert_eq!(u.u7, 100.0, "the reported weekly figure wins");
         assert_eq!(u.reset7, Some(999));
@@ -1179,7 +1408,7 @@ mod tests {
         for (id, u5, u7, r7) in
             [("one", 0.0, 100.0, now + 8 * 3600), ("two", 0.0, 100.0, now + 4 * 3600), ("three", 17.0, 13.0, 0)]
         {
-            cache.insert(id.into(), CacheEntry { u5, u7, ok: true, ts: now, good_ts: now, r5: 0, r7, err: String::new() });
+            cache.insert(id.into(), CacheEntry { u5, u7, ok: true, ts: now, good_ts: now, r5: 0, r7, ..Default::default() });
         }
         write_cache(&cache);
 
@@ -1202,7 +1431,7 @@ mod tests {
         // them all — the least-bad, not nothing.
         let mut cache = Cache::new();
         for (id, u7) in [("one", 100.0), ("two", 95.0), ("three", 99.0)] {
-            cache.insert(id.into(), CacheEntry { u5: 0.0, u7, ok: true, ts: now, good_ts: now, r5: 0, r7: now + 3600, err: String::new() });
+            cache.insert(id.into(), CacheEntry { u5: 0.0, u7, ok: true, ts: now, good_ts: now, r5: 0, r7: now + 3600, ..Default::default() });
         }
         write_cache(&cache);
         assert_eq!(best_cached(&accs).unwrap().account.id, "two", "lowest pressure of a bad lot");
@@ -1278,7 +1507,7 @@ mod tests {
             write_cache(&theirs);
             vec![Probe { account: stale[0].clone(), u5: 7.0, ok: true, ..Default::default() }]
         };
-        refresh_with(&accs, Duration::from_secs(60), probe);
+        refresh_with(&accs, Duration::from_secs(60), None, probe);
 
         let after = read_cache();
         assert_eq!(after.get("theirs").map(|e| e.u5), Some(42.0), "a concurrent entry was erased");
@@ -1303,7 +1532,7 @@ mod tests {
         write_cache(&seed);
 
         let mut probed = false;
-        refresh_with(&accs, Duration::ZERO, |stale| {
+        refresh_with(&accs, Duration::ZERO, None, |stale| {
             probed = true;
             vec![Probe { account: stale[0].clone(), u5: 9.0, ok: true, ..Default::default() }]
         });
@@ -1311,7 +1540,7 @@ mod tests {
         assert_eq!(read_cache().get("mine").map(|e| e.u5), Some(9.0));
 
         // And the same call without forcing leaves that fresh value alone.
-        refresh_with(&accs, Duration::from_secs(60), |_| panic!("nothing was stale"));
+        refresh_with(&accs, Duration::from_secs(60), None, |_| panic!("nothing was stale"));
 
         unsafe { std::env::remove_var("HOUSTON_HOME") };
     }
@@ -1353,5 +1582,284 @@ mod tests {
         assert!(expired_ms(n.timestamp_millis() - 1, n)); // past
         assert!(!expired_ms(n.timestamp_millis() + 120_000, n)); // 2min out → fine
         assert!(expired_ms(n.timestamp_millis() + 30_000, n)); // 30s out → within margin
+    }
+
+    // --- refresh_and_save / probe_account against a local HTTP server --------
+
+    /// One request as the fake server sees it.
+    struct Req {
+        path: String,
+        auth: String,
+        body: String,
+    }
+
+    /// A tiny HTTP/1.1 server on 127.0.0.1 that answers every request with
+    /// `handler`. It lives for the rest of the test process (detached thread),
+    /// which is fine: each test gets its own port.
+    fn serve(handler: impl Fn(&Req) -> (u16, String) + Send + 'static) -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).is_err() {
+                    continue;
+                }
+                let path = first.split_whitespace().nth(1).unwrap_or_default().to_string();
+                let (mut auth, mut len) = (String::new(), 0usize);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if lower.starts_with("authorization:") {
+                        auth = line["authorization:".len()..].trim().to_string();
+                    } else if lower.starts_with("content-length:") {
+                        len = line["content-length:".len()..].trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0; len];
+                let _ = reader.read_exact(&mut body);
+                let req = Req { path, auth, body: String::from_utf8_lossy(&body).into_owned() };
+                let (status, out) = handler(&req);
+                let mut s = stream;
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                    out.len()
+                );
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// An account whose `.credentials.json` holds the given tokens.
+    fn logged_in(dir: &std::path::Path, access: &str, refresh: &str, expires_at: i64) -> Account {
+        let cfg = dir.join("acct");
+        std::fs::create_dir_all(&cfg).unwrap();
+        write_creds(&cfg, access, refresh, expires_at);
+        Account { id: "acct".into(), config_dir: cfg.to_string_lossy().into_owned(), ..Default::default() }
+    }
+
+    fn write_creds(cfg: &std::path::Path, access: &str, refresh: &str, expires_at: i64) {
+        let v = serde_json::json!({"claudeAiOauth": {"accessToken": access, "refreshToken": refresh, "expiresAt": expires_at, "scopes": ["user:inference"]}});
+        std::fs::write(cfg.join(".credentials.json"), v.to_string()).unwrap();
+    }
+
+    const USAGE_OK: &str = r#"{"five_hour":{"utilization":12,"resets_at":null},"seven_day":null}"#;
+
+    fn far() -> i64 {
+        Utc::now().timestamp_millis() + 3_600_000
+    }
+
+    fn eps(base: &str) -> (String, String) {
+        (format!("{base}/usage"), format!("{base}/token"))
+    }
+
+    /// The happy refresh path end to end: the endpoint rejects a token whose
+    /// expiresAt still looks valid, Houston refreshes once, retries with the
+    /// new token, and PERSISTS the rotated refresh token.
+    #[test]
+    fn a_401_refreshes_once_retries_and_persists_the_rotated_token() {
+        let base = serve(|r| match (r.path.as_str(), r.auth.as_str()) {
+            ("/usage", "Bearer new") => (200, USAGE_OK.into()),
+            ("/usage", _) => (401, "{}".into()),
+            ("/token", _) if r.body.contains("\"r1\"") => {
+                (200, r#"{"access_token":"new","refresh_token":"r2","expires_in":3600}"#.into())
+            }
+            _ => (400, r#"{"error":"invalid_grant"}"#.into()),
+        });
+        let (u, t) = eps(&base);
+        let tmp = tempfile::tempdir().unwrap();
+        let a = logged_in(tmp.path(), "old", "r1", far());
+
+        let p = probe_account_at(&a, Duration::from_secs(5), Utc::now(), &Endpoints { usage: &u, token: &t, settle: Duration::ZERO });
+        assert!(p.ok, "{} {:?}", p.err, p.failure);
+        assert_eq!(p.u5, 12.0);
+        let c = a.credential().unwrap();
+        assert_eq!((c.access_token.as_str(), c.refresh_token.as_str()), ("new", "r2"), "the rotation was saved");
+    }
+
+    /// Each failure lands in the right class, and only the ones a login fixes
+    /// say "login". The old code labelled every refresh failure "re-login" —
+    /// an offline laptop included — and threw the refresh error away on the
+    /// 401 path, reporting "unauthorized (re-login)" for a network failure.
+    #[test]
+    fn failures_are_classified_and_only_login_ones_ask_for_login() {
+        let tmp = tempfile::tempdir().unwrap();
+        let expired = Utc::now().timestamp_millis() - 3_600_000;
+        let probe = |a: &Account, u: &str, t: &str| {
+            probe_account_at(a, Duration::from_secs(2), Utc::now(), &Endpoints { usage: u, token: t, settle: Duration::from_millis(100) })
+        };
+        // A port nothing listens on: bind, note it, close.
+        let dead = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+
+        // Expired token, token endpoint unreachable → transient.
+        let a = logged_in(tmp.path(), "old", "r1", expired);
+        let p = probe(&a, &format!("{dead}/usage"), &format!("{dead}/token"));
+        assert!(matches!(p.failure, Some(ProbeFailure::RefreshFailed(_))), "{:?}", p.failure);
+        assert!(!p.failure.as_ref().unwrap().needs_login(), "offline is not a login problem: {}", p.err);
+
+        // Expired token, refresh token rejected and nobody rotated it → login.
+        let base = serve(|r| match r.path.as_str() {
+            "/token" => (400, r#"{"error":"invalid_grant"}"#.into()),
+            _ => (200, USAGE_OK.into()),
+        });
+        let (u, t) = eps(&base);
+        let a = logged_in(tmp.path(), "old", "r1", expired);
+        let p = probe(&a, &u, &t);
+        assert!(matches!(p.failure, Some(ProbeFailure::RefreshRejected(_))), "{:?}", p.failure);
+        assert!(p.failure.as_ref().unwrap().needs_login());
+        assert!(p.err.contains("houston run -a acct"), "{}", p.err);
+
+        // Token endpoint 503 → transient.
+        let base = serve(|r| match r.path.as_str() {
+            "/token" => (503, "{}".into()),
+            _ => (200, USAGE_OK.into()),
+        });
+        let (u, t) = eps(&base);
+        let a = logged_in(tmp.path(), "old", "r1", expired);
+        let p = probe(&a, &u, &t);
+        assert!(matches!(p.failure, Some(ProbeFailure::RefreshFailed(_))), "{:?}", p.failure);
+
+        // A 401 whose refresh then fails on the network reports the NETWORK.
+        let base = serve(|_| (401, "{}".into()));
+        let a = logged_in(tmp.path(), "old", "r1", far());
+        let p = probe(&a, &format!("{base}/usage"), &format!("{dead}/token"));
+        assert!(matches!(p.failure, Some(ProbeFailure::RefreshFailed(_))), "{:?}", p.failure);
+        assert!(!p.err.contains("re-login"), "{}", p.err);
+
+        // A 401 that survives a successful refresh is the token's fault.
+        let base = serve(|r| match r.path.as_str() {
+            "/token" => (200, r#"{"access_token":"new","refresh_token":"r2","expires_in":3600}"#.into()),
+            _ => (401, "{}".into()),
+        });
+        let (u, t) = eps(&base);
+        let a = logged_in(tmp.path(), "old", "r1", far());
+        assert_eq!(probe(&a, &u, &t).failure, Some(ProbeFailure::TokenRejected));
+
+        // Usage endpoint down → transient, not login.
+        let base = serve(|_| (500, "{}".into()));
+        let (u, t) = eps(&base);
+        let a = logged_in(tmp.path(), "old", "r1", far());
+        let p = probe(&a, &u, &t);
+        assert_eq!(p.failure, Some(ProbeFailure::Usage("usage HTTP 500".into())));
+
+        // No credential at all.
+        let none = Account { id: "none".into(), config_dir: tmp.path().join("nobody").to_string_lossy().into_owned(), ..Default::default() };
+        assert_eq!(probe(&none, &u, &t).failure, Some(ProbeFailure::NotLoggedIn));
+    }
+
+    /// The race with Claude Code, which does not take Houston's lock: Claude
+    /// spends refresh token r1 a moment before Houston does, so Houston gets
+    /// invalid_grant for a token that was valid when it read it. Houston must
+    /// re-read the credential and adopt what Claude wrote, not ask for a login.
+    #[test]
+    fn an_invalid_grant_adopts_the_token_claude_rotated_meanwhile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let expired = Utc::now().timestamp_millis() - 3_600_000;
+        let a = logged_in(tmp.path(), "old", "r1", expired);
+        let cfg = a.resolve_config_dir().unwrap();
+        let base = serve(move |r| match (r.path.as_str(), r.auth.as_str()) {
+            ("/token", _) => {
+                // "Claude" wins the race: it writes its rotated pair, and the
+                // server then rejects Houston's now-spent r1.
+                write_creds(&cfg, "fresh", "r2", Utc::now().timestamp_millis() + 3_600_000);
+                (400, r#"{"error":"invalid_grant"}"#.into())
+            }
+            ("/usage", "Bearer fresh") => (200, USAGE_OK.into()),
+            _ => (401, "{}".into()),
+        });
+        let (u, t) = eps(&base);
+        let p = probe_account_at(&a, Duration::from_secs(5), Utc::now(), &Endpoints { usage: &u, token: &t, settle: Duration::from_secs(1) });
+        assert!(p.ok, "the rotated token should have been adopted: {} {:?}", p.err, p.failure);
+        let c = a.credential().unwrap();
+        assert_eq!(c.refresh_token, "r2", "Claude's rotation is left as it wrote it");
+    }
+
+    /// The typed verdict travels through the cache: a transient failure whose
+    /// wording happens to mention a login marker does not ask for one, and a
+    /// legacy entry with no verdict still classifies by its words.
+    #[test]
+    fn the_login_verdict_is_cached_typed() {
+        let a = Account { id: "a1".into(), ..Default::default() };
+        let off = Probe { account: a.clone(), err: "could not refresh: proxy says not logged in".into(), failure: Some(ProbeFailure::RefreshFailed("x".into())), ..Default::default() };
+        let e = merge_probe(None, &off, 1_000);
+        let u = project(std::slice::from_ref(&a), &Cache::from([("a1".to_string(), e)]), 1_000);
+        assert!(!u[0].needs_login(), "typed transient failure, whatever the words say");
+        let dead = Probe { account: a.clone(), err: "x".into(), failure: Some(ProbeFailure::TokenRejected), ..Default::default() };
+        let e = merge_probe(None, &dead, 1_000);
+        assert_eq!(e.login, Some(true));
+        let legacy = CacheEntry { err: "refresh rejected (re-login: …)".into(), ..Default::default() };
+        let u = project(std::slice::from_ref(&a), &Cache::from([("a1".to_string(), legacy)]), 1_000);
+        assert!(u[0].needs_login(), "an old entry falls back to the wording");
+    }
+
+    /// A cached window whose reset has passed has reset: the account must be
+    /// usable from the cache again instead of being skipped until a probe.
+    #[test]
+    fn a_cached_reset_that_has_passed_frees_the_window() {
+        let now = 1_000_000;
+        let acc = |id: &str, last: i64| Account { id: id.into(), last_use: format!("@{last}"), ..Default::default() };
+        let accs = vec![acc("was-full", 1), acc("busy", 2)];
+        let mut cache = Cache::new();
+        cache.insert("was-full".into(), CacheEntry { u7: 100.0, r7: now - 60, ok: true, ts: now - 600, ..Default::default() });
+        cache.insert("busy".into(), CacheEntry { u5: 60.0, r5: now + 3600, ok: true, ts: now, ..Default::default() });
+        let probes = cached_probes(&accs, &cache, DateTime::from_timestamp(now, 0).unwrap());
+        assert_eq!(probes[0].u7, 0.0, "the weekly window renewed a minute ago");
+        let ok: Vec<&Probe> = probes.iter().collect();
+        assert_eq!(pick_best(&ok).id, "was-full");
+        let u = project(&accs, &cache, now);
+        assert_eq!((u[0].u7, u[0].reset7), (0.0, None), "the bars agree with the launcher");
+        assert_eq!(u[1].u5, 60.0, "a window still running keeps its value");
+    }
+
+    /// A forced refresh that meets a running one WAITS and then probes; it
+    /// used to return at once having done nothing (and `usage --refresh
+    /// --force` exited 0). A routine refresh still leaves it to the holder.
+    #[test]
+    fn a_forced_refresh_waits_for_a_busy_lock_instead_of_doing_nothing() {
+        let _g = crate::TEST_ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("HOUSTON_HOME", tmp.path()) };
+
+        let accs = vec![Account { id: "mine".into(), ..Default::default() }];
+        let lock_path = cache_path().with_extension("json.lock");
+        let held = flock::try_acquire(&lock_path).expect("lock is free");
+
+        let routine = refresh_with(&accs, Duration::ZERO, None, |_| panic!("a routine refresh must not wait or probe"));
+        assert_eq!(routine, RefreshOutcome::Busy);
+
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(held);
+        });
+        let forced = refresh_with(&accs, Duration::ZERO, Some(Duration::from_secs(5)), |stale| {
+            vec![Probe { account: stale[0].clone(), ok: false, err: "down".into(), ..Default::default() }]
+        });
+        release.join().unwrap();
+        assert_eq!(forced, RefreshOutcome::Probed { ok: 0, failed: 1 });
+        assert!(forced.all_failed(), "and the caller can tell every probe failed");
+        assert!(!RefreshOutcome::Probed { ok: 1, failed: 1 }.all_failed());
+        assert!(!RefreshOutcome::Fresh.all_failed());
+
+        unsafe { std::env::remove_var("HOUSTON_HOME") };
+    }
+
+    #[test]
+    fn lru_orders_by_time_across_last_use_formats() {
+        // An RFC3339 stamp (v1) sorts before every `@…` one as a string, so it
+        // was "least recently used" forever even when it was the newest.
+        let accs = vec![
+            Account { id: "v1-recent".into(), last_use: "2099-01-01T00:00:00Z".into(), ..Default::default() },
+            Account { id: "v2-old".into(), last_use: "@1000".into(), ..Default::default() },
+        ];
+        assert_eq!(lru_first(&accs).id, "v2-old");
     }
 }

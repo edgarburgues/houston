@@ -82,14 +82,29 @@ pub fn is_known(name: &str) -> bool {
     KEYS.iter().any(|k| k.name == name)
 }
 
-fn settings_path(a: &Account) -> Option<std::path::PathBuf> {
-    Some(a.resolve_config_dir()?.join("settings.json"))
+use crate::claude_settings::settings_path;
+
+/// One account's value for a key, keeping "cannot read" apart from "unset":
+/// `Ok(None)` when there is no config dir, no `settings.json`, or no value;
+/// `Err` when the file exists and cannot be read or parsed.
+///
+/// The decisions in this module need the difference. Folded into `None`, a
+/// corrupt account counted as agreeing with every account that leaves a key
+/// unset, and a sync FROM a corrupt account reported "source unset" — the
+/// wrong problem, with the real one hidden.
+pub fn read(a: &Account, key: &str) -> Result<Option<Value>, String> {
+    let Some(p) = settings_path(a) else { return Ok(None) };
+    match jsonedit::read_obj(&p) {
+        Ok(obj) => Ok(obj.get(key).cloned().filter(|v| !v.is_null())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("settings.json unreadable: {e}")),
+    }
 }
 
-/// One account's value for a key: `None` when unset (or unreadable).
+/// One account's value for a key, for DISPLAY: `None` when unset or unreadable.
+/// Anything that decides or writes uses `read`.
 pub fn get(a: &Account, key: &str) -> Option<Value> {
-    let p = settings_path(a)?;
-    jsonedit::read_obj(&p).ok()?.get(key).cloned().filter(|v| !v.is_null())
+    read(a, key).ok().flatten()
 }
 
 /// A compact one-line rendering, so a table row stays a row.
@@ -128,11 +143,13 @@ fn clip(s: &str) -> String {
     crate::text::clip(s, CELL)
 }
 
-/// Whether every account agrees about a key.
+/// Whether every account agrees about a key. An account whose settings cannot
+/// be read agrees with nobody: nothing is known about what it says.
 pub fn agrees(accs: &[Account], key: &str) -> bool {
-    let mut it = accs.iter().map(|a| get(a, key));
-    let Some(first) = it.next() else { return true };
-    it.all(|v| v == first)
+    let Ok(vals) = accs.iter().map(|a| read(a, key)).collect::<Result<Vec<_>, _>>() else {
+        return false;
+    };
+    vals.windows(2).all(|w| w[0] == w[1])
 }
 
 /// What a sync would do to one account.
@@ -151,7 +168,31 @@ pub enum Change {
     SourceUnset,
 }
 
+/// Compute, without writing, what `sync` would do for one key — row for row the
+/// same answers, including an `Err` for an account whose settings cannot be read
+/// (every row, when that account is the source).
+pub fn plan_checked(accs: &[Account], source: &Account, key: &str) -> Vec<(String, Result<Change, String>)> {
+    let want = read(source, key);
+    accs.iter()
+        .filter(|a| a.id != source.id)
+        .map(|a| {
+            let change = match (&want, read(a, key)) {
+                (Err(e), _) => Err(format!("source account-{}: {e}", source.id)),
+                (Ok(None), _) => Ok(Change::SourceUnset),
+                (Ok(Some(_)), Err(e)) => Err(e),
+                (Ok(Some(w)), Ok(Some(h))) if *w == h => Ok(Change::Same),
+                (Ok(Some(_)), Ok(None)) => Ok(Change::Add),
+                (Ok(Some(_)), Ok(Some(h))) => Ok(Change::Replace(summarize(Some(&h)))),
+            };
+            (a.id.clone(), change)
+        })
+        .collect()
+}
+
 /// Compute, without writing, what `sync` would do for one key.
+///
+/// An unreadable account reads as unset here; `plan_checked` tells the two
+/// apart and is what a dry run should show.
 pub fn plan(accs: &[Account], source: &Account, key: &str) -> Vec<(String, Change)> {
     let want = get(source, key);
     accs.iter()
@@ -174,16 +215,26 @@ pub fn plan(accs: &[Account], source: &Account, key: &str) -> Vec<(String, Chang
 /// Only ever called after a dry run has been shown: this rewrites values that
 /// decide what Claude does without asking.
 pub fn sync(accs: &[Account], source: &Account, key: &str) -> Vec<(String, Result<Change, String>)> {
-    let Some(want) = get(source, key) else {
-        return accs
-            .iter()
-            .filter(|a| a.id != source.id)
-            .map(|a| (a.id.clone(), Ok(Change::SourceUnset)))
-            .collect();
+    let want = match read(source, key) {
+        Ok(Some(v)) => v,
+        // Nothing to copy, or nothing KNOWN to copy: say which, on every row.
+        other => {
+            let row = match other {
+                Err(e) => Err(format!("source account-{}: {e}", source.id)),
+                _ => Ok(Change::SourceUnset),
+            };
+            return accs.iter().filter(|a| a.id != source.id).map(|a| (a.id.clone(), row.clone())).collect();
+        }
     };
     let mut out = Vec::new();
     for a in accs.iter().filter(|a| a.id != source.id) {
-        let before = get(a, key);
+        let before = match read(a, key) {
+            Ok(b) => b,
+            Err(e) => {
+                out.push((a.id.clone(), Err(e)));
+                continue;
+            }
+        };
         if before.as_ref() == Some(&want) {
             out.push((a.id.clone(), Ok(Change::Same)));
             continue;
@@ -223,7 +274,15 @@ pub fn sync(accs: &[Account], source: &Account, key: &str) -> Vec<(String, Resul
 pub fn set_everywhere(accs: &[Account], key: &str, value: Option<&Value>) -> Vec<(String, Result<Change, String>)> {
     let mut out = Vec::new();
     for a in accs {
-        let before = get(a, key);
+        // An unreadable file is not "already unset": removing a key from it
+        // would otherwise report Same and leave the account as it was.
+        let before = match read(a, key) {
+            Ok(b) => b,
+            Err(e) => {
+                out.push((a.id.clone(), Err(e)));
+                continue;
+            }
+        };
         if before.as_ref() == value {
             out.push((a.id.clone(), Ok(Change::Same)));
             continue;
@@ -237,7 +296,7 @@ pub fn set_everywhere(accs: &[Account], key: &str, value: Option<&Value>) -> Vec
         let res = jsonedit::patch(&p, false, |obj| {
             match &want {
                 Some(v) => obj.insert(key_owned.clone(), v.clone()),
-                None => obj.remove(&key_owned),
+                None => obj.shift_remove(&key_owned),
             };
             Ok(())
         });
@@ -346,6 +405,33 @@ mod tests {
         assert!(matches!(removed[0].1, Ok(Change::Replace(_))));
         assert_eq!(get(&accs[0], "theme"), None);
         assert_eq!(get(&accs[0], "model"), Some(Value::from("opus")), "removal is surgical");
+    }
+
+    /// "Cannot read" is not "unset": a corrupt account used to agree with every
+    /// account that leaves a key unset, and a sync FROM it said "source unset".
+    #[test]
+    fn an_unreadable_account_is_neither_agreement_nor_an_unset_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let accs = fleet(tmp.path(), &[("ok", "{}"), ("bad", "{not json"), ("t", r#"{"theme":"dark"}"#)]);
+        assert!(read(&accs[1], "theme").is_err());
+        assert_eq!(read(&accs[0], "theme"), Ok(None));
+        assert!(!agrees(&accs[..2], "theme"), "a corrupt account agrees with nobody");
+
+        let from_bad = sync(&accs, &accs[1], "theme");
+        assert!(from_bad.iter().all(|(_, r)| matches!(r, Err(e) if e.contains("account-bad"))), "{from_bad:?}");
+        let planned = plan_checked(&accs, &accs[1], "theme");
+        assert!(planned.iter().all(|(_, r)| r.is_err()), "{planned:?}");
+
+        // As a target: reported, never "added" over.
+        let into_bad = plan_checked(&accs, &accs[2], "theme");
+        assert!(matches!(&into_bad[1], (id, Err(_)) if id == "bad"), "{into_bad:?}");
+        let synced = sync(&accs, &accs[2], "theme");
+        assert!(matches!(&synced[1], (id, Err(_)) if id == "bad"), "{synced:?}");
+        // Removing a key from a file nobody can read is not "already done".
+        let removed = set_everywhere(&accs, "theme", None);
+        assert!(matches!(&removed[1], (id, Err(_)) if id == "bad"), "{removed:?}");
+        let raw = std::fs::read_to_string(std::path::Path::new(&accs[1].config_dir).join("settings.json")).unwrap();
+        assert_eq!(raw, "{not json", "the corrupt file is left alone");
     }
 
     #[test]

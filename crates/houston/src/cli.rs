@@ -5,6 +5,7 @@
 //! the least-recently-used logged-in account and `statusline` renders the
 //! active account from the JSON Claude already pipes in.
 
+use crate::args::{self, Spec};
 use anyhow::{anyhow, Context};
 use houston_core::{accounts, config::Config, paths, plugin, store::Store};
 use std::io::Read;
@@ -12,9 +13,27 @@ use std::path::PathBuf;
 
 // ------------------------------------------------------------------ doctor --
 
+/// `houston doctor [--fix] [--resync-settings]` — audit everything; repair
+/// only when asked.
+///
+/// Without `--fix` it changes NOTHING: it used to relink drifted data dirs on
+/// every run, so "let me just look" rewrote junctions. Exits 1 when it found a
+/// problem it did not (or could not) fix, so a script or a scheduled task can
+/// act on the answer without parsing the report.
 pub fn doctor(args: &[String]) -> anyhow::Result<()> {
-    let do_fix = args.iter().any(|a| a == "--fix");
-    let do_resync = args.iter().any(|a| a == "--resync-settings");
+    let a = args::parse(
+        args,
+        &Spec {
+            usage: "houston doctor [--fix] [--resync-settings]",
+            switches: &[&["--fix"], &["--resync-settings"]],
+            options: &[],
+            positional: (0, 0),
+        },
+    )?;
+    let do_fix = a.flag("--fix");
+    let do_resync = a.flag("--resync-settings");
+    // Problems found and not repaired; any of them makes the exit code 1.
+    let mut problems: Vec<String> = Vec::new();
     println!("Houston 2.0 · doctor\n");
     println!("store: {}", paths::store_dir().display());
 
@@ -27,6 +46,9 @@ pub fn doctor(args: &[String]) -> anyhow::Result<()> {
         // age of the credential goes next to it: that is the number that predicts
         // the failure, and the failure is otherwise discovered at the worst moment.
         let logged = if a.logged_in() { "logged in" } else { "NOT logged in" };
+        if !a.logged_in() {
+            problems.push(format!("account {} is not logged in", a.id));
+        }
         let age = a
             .credential_age_days()
             .map(|d| format!("cred {d}d"))
@@ -43,7 +65,10 @@ pub fn doctor(args: &[String]) -> anyhow::Result<()> {
     match std::fs::read(&cfg_path) {
         Ok(b) => match serde_json::from_slice::<Config>(&b) {
             Ok(_) => println!("\nconfig: {} (valid)", cfg_path.display()),
-            Err(e) => println!("\nconfig: {} — INVALID ({e}); using defaults", cfg_path.display()),
+            Err(e) => {
+                println!("\nconfig: {} — INVALID ({e}); using defaults", cfg_path.display());
+                problems.push("config is invalid".into());
+            }
         },
         Err(_) => println!("\nconfig: none yet (built-in default)"),
     }
@@ -74,6 +99,9 @@ pub fn doctor(args: &[String]) -> anyhow::Result<()> {
         if matches!(p.manifest.runtime, plugin::Runtime::Wasm { .. }) {
             println!("      sandboxed: no files, no network, own killable process");
         }
+        if !flags.is_empty() {
+            problems.push(format!("plugin {} cannot run", p.manifest.name));
+        }
         for f in flags {
             println!("      {f}");
         }
@@ -81,35 +109,36 @@ pub fn doctor(args: &[String]) -> anyhow::Result<()> {
 
     // Store loads?
     match Store::load() {
-        Ok(s) => println!("\nstore: {} metas · {} programs", s.meta.len(), s.programs.len()),
-        Err(e) => println!("\nstore: ERROR {e}"),
+        Ok(s) => {
+            println!("\nstore: {} metas · {} programs", s.meta.len(), s.programs.len());
+            // A program file that does not parse is skipped by the loader; say
+            // which, or it just vanishes from the list.
+            for line in &s.unreadable {
+                println!("  unreadable program: {line}");
+            }
+            if !s.unreadable.is_empty() {
+                problems.push(format!("{} program file(s) unreadable", s.unreadable.len()));
+            }
+        }
+        Err(e) => {
+            println!("\nstore: ERROR {e}");
+            problems.push("the store does not load".into());
+        }
     }
 
     // Shared data links: report every account's drift, then heal what's safe.
     use houston_core::heal;
     println!("\nshared store: {}", heal::shared_dir().display());
-    let shared = heal::shared_dir();
-    let mut drift = 0;
-    for a in &accs {
-        let Some(cd) = a.resolve_config_dir() else { continue };
-        if !cd.is_dir() {
-            continue;
-        }
-        for d in heal::SHARE_DIRS {
-            let state = heal::classify(&cd.join(d), &shared.join(d));
-            if state != heal::LinkState::Ok {
-                println!("  account-{}/{d}: {state}", a.id);
-                drift += 1;
-            }
-        }
-    }
+    let drift = link_drift(&accs, true);
     if drift == 0 {
         println!("  all {} dirs linked in every account", heal::SHARE_DIRS.len());
-    } else {
+    } else if do_fix {
         let res = heal::heal(&accs);
         for line in res.relinked.iter().chain(res.notices().iter()) {
             println!("  heal: {line}");
         }
+    } else {
+        println!("  {drift} link(s) drifted — `houston doctor --fix` relinks them");
     }
 
     // What CLAUDE's own settings say about the two things Houston depends on:
@@ -186,7 +215,10 @@ pub fn doctor(args: &[String]) -> anyhow::Result<()> {
                     println!("  ! {l}");
                 }
             }
-            Err(e) => println!("  ERROR {e}"),
+            Err(e) => {
+                println!("  ERROR {e}");
+                problems.push(format!("--fix failed: {e}"));
+            }
         }
         // Status-line settings are part of --fix; retention deliberately is not
         // (see claude_settings: keeping or dropping history is the user's call).
@@ -194,13 +226,23 @@ pub fn doctor(args: &[String]) -> anyhow::Result<()> {
             match cs::ensure_statusline(a) {
                 Ok(Some(what)) => println!("  + account-{}: {what}", a.id),
                 Ok(None) => {}
-                Err(e) => println!("  ! account-{}: settings.json not patched: {e}", a.id),
+                Err(e) => {
+                    println!("  ! account-{}: settings.json not patched: {e}", a.id);
+                    problems.push(format!("account {}: settings.json not patched", a.id));
+                }
             }
         }
+        // Whatever --fix could not relink is still a problem.
+        let left = link_drift(&accs, false);
+        if left > 0 {
+            problems.push(format!("{left} data link(s) still drifted after --fix"));
+        }
+    } else if drift > 0 {
+        problems.push(format!("{drift} data link(s) drifted"));
     }
 
-    // --resync-settings propagates the shared settings/mcp into every account,
-    // overwriting per-account copies (previous kept as .bak).
+    // --resync-settings merges the shared seed into every account without
+    // touching owned keys (statusLine, hooks, plugins, policy); see heal.
     if do_resync {
         println!("\n--resync-settings:");
         match heal::resync_settings(&accs) {
@@ -215,12 +257,43 @@ pub fn doctor(args: &[String]) -> anyhow::Result<()> {
                     println!("  ! {l}");
                 }
             }
-            Err(e) => println!("  ERROR {e}"),
+            Err(e) => {
+                println!("  ERROR {e}");
+                problems.push(format!("--resync-settings failed: {e}"));
+            }
         }
     }
 
     println!("\nAll checks ran.");
-    Ok(())
+    if problems.is_empty() {
+        return Ok(());
+    }
+    println!("{} problem(s): {}", problems.len(), problems.join("; "));
+    Err(args::Exit(1).into())
+}
+
+/// How many shared-data links are not what they should be, across accounts
+/// whose config dir exists. Read-only; `report` prints each one.
+fn link_drift(accs: &[accounts::Account], report: bool) -> usize {
+    use houston_core::heal;
+    let shared = heal::shared_dir();
+    let mut drift = 0;
+    for a in accs {
+        let Some(cd) = a.resolve_config_dir() else { continue };
+        if !cd.is_dir() {
+            continue;
+        }
+        for d in heal::SHARE_DIRS {
+            let state = heal::classify(&cd.join(d), &shared.join(d));
+            if state != heal::LinkState::Ok {
+                if report {
+                    println!("  account-{}/{d}: {state}", a.id);
+                }
+                drift += 1;
+            }
+        }
+    }
+    drift
 }
 
 // ---------------------------------------------------------------- accounts --
@@ -245,10 +318,24 @@ pub fn accounts_ls() -> anyhow::Result<()> {
 /// linked data dirs). Registering alone would leave an account nobody can log
 /// into.
 pub fn accounts_cmd(args: &[String]) -> anyhow::Result<()> {
+    const USAGE: &str = "houston accounts [ls | add <label> | rm <id>]";
+    let sub = |usage: &'static str, n: usize| {
+        args::parse(&args[1..], &Spec { usage, switches: &[], options: &[], positional: (n, n) })
+    };
     match args.first().map(String::as_str) {
-        None | Some("ls") | Some("list") => accounts_ls(),
+        None => accounts_ls(),
+        Some("ls") | Some("list") => {
+            sub("houston accounts ls", 0)?;
+            accounts_ls()
+        }
+        Some("--help") | Some("-h") => {
+            println!("usage: {USAGE}");
+            Ok(())
+        }
         Some("add") => {
-            let label = args.get(1).ok_or_else(|| anyhow!("usage: houston accounts add <label>"))?;
+            // `accounts add --help` used to register an account called --help.
+            let a = sub("houston accounts add <label>", 1)?;
+            let label = &a.positional()[0];
             let a = accounts::add(label, &now_stamp()).context("registering the account")?;
             println!("added account '{}' (label: {})", a.id, a.label);
             // Build its dir, seed .claude.json with the identity stripped, copy
@@ -264,7 +351,8 @@ pub fn accounts_cmd(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         Some("rm") | Some("remove") => {
-            let id = args.get(1).ok_or_else(|| anyhow!("usage: houston accounts rm <id>"))?;
+            let a = sub("houston accounts rm <id>", 1)?;
+            let id = &a.positional()[0];
             let accs = accounts::load().unwrap_or_default();
             let Some(a) = accs.iter().find(|a| &a.id == id) else {
                 return Err(anyhow!("no such account: {id}"));
@@ -282,14 +370,19 @@ pub fn accounts_cmd(args: &[String]) -> anyhow::Result<()> {
             }
             Ok(())
         }
-        Some(other) => Err(anyhow!("unknown accounts subcommand: {other} (ls | add <label> | rm <id>)")),
+        Some(other) => Err(args::usage_error(format!("unknown accounts subcommand: {other}\nusage: {USAGE}"))),
     }
 }
 
 /// `houston export <id-prefix> [out.md]` — render a transcript to Markdown.
 /// The id may be any unique prefix (the short form the UI shows is enough).
 pub fn export(args: &[String]) -> anyhow::Result<()> {
-    let needle = args.first().ok_or_else(|| anyhow!("usage: houston export <mission-id> [out.md]"))?;
+    let a = args::parse(
+        args,
+        &Spec { usage: "houston export <mission-id> [out.md]", switches: &[], options: &[], positional: (1, 2) },
+    )?;
+    let args = a.positional();
+    let needle = &args[0];
     let missions = houston_core::scan::scan_all();
     let hits: Vec<_> = missions.iter().filter(|m| m.id.starts_with(needle.as_str())).collect();
     let m = match hits.len() {
@@ -298,7 +391,8 @@ pub fn export(args: &[String]) -> anyhow::Result<()> {
         n => {
             eprintln!("{n} missions match {needle:?}:");
             for m in hits.iter().take(10) {
-                eprintln!("  {}  {}", &m.id[..12.min(m.id.len())], m.title);
+                let id = houston_core::text::sanitize_line(&m.id);
+                eprintln!("  {}  {}", id.chars().take(12).collect::<String>(), houston_core::text::sanitize_line(&m.title));
             }
             return Err(anyhow!("ambiguous id — use a longer prefix"));
         }
@@ -319,9 +413,18 @@ pub fn export(args: &[String]) -> anyhow::Result<()> {
 /// `--check`, download the verified binary for this platform and swap it in.
 pub fn update(args: &[String]) -> anyhow::Result<()> {
     use houston_core::update as up;
-    let check_only = args.iter().any(|a| a == "--check" || a == "-n");
-    let assume_yes = args.iter().any(|a| a == "--yes" || a == "-y");
-    let allow_unsigned = args.iter().any(|a| a == "--allow-unsigned");
+    let a = args::parse(
+        args,
+        &Spec {
+            usage: "houston update [--check] [--yes] [--allow-unsigned]",
+            switches: &[&["--check", "-n"], &["--yes", "-y"], &["--allow-unsigned"]],
+            options: &[],
+            positional: (0, 0),
+        },
+    )?;
+    let check_only = a.flag("--check");
+    let assume_yes = a.flag("--yes");
+    let allow_unsigned = a.flag("--allow-unsigned");
     let current = env!("CARGO_PKG_VERSION");
 
     println!("current: {current}   repo: {}", up::repo());
@@ -340,7 +443,8 @@ pub fn update(args: &[String]) -> anyhow::Result<()> {
     }
     if check_only {
         println!("\n{latest} is newer — run `houston update` to install it.");
-        return Ok(());
+        // The answer is in the exit code too, so a script needs no parsing.
+        return Err(args::Exit(args::UPDATE_AVAILABLE).into());
     }
     // Replacing the binary the user runs daily is not something to do on a
     // guess: confirm unless they passed --yes.
@@ -391,7 +495,9 @@ fn default_key_dir() -> PathBuf {
 /// public half is shown, because that is the half meant to be published.
 pub fn keygen(args: &[String]) -> anyhow::Result<()> {
     use houston_core::update as up;
-    let dir = args.first().map(PathBuf::from).unwrap_or_else(default_key_dir);
+    // `keygen --help` used to create a key directory called `--help`.
+    let a = args::parse(args, &Spec { usage: "houston keygen [dir]", switches: &[], options: &[], positional: (0, 1) })?;
+    let dir = a.positional().first().map(PathBuf::from).unwrap_or_else(default_key_dir);
     let (pub_path, sec_path) = (dir.join("houston.pub"), dir.join("houston.key"));
 
     // Never clobber an existing key: that would invalidate every release signed
@@ -421,8 +527,9 @@ pub fn keygen(args: &[String]) -> anyhow::Result<()> {
 }
 
 /// `houston sign <file> --tag <release> [--key <path>]` — write `<file>.minisig`
-/// next to it. The key comes from $HOUSTON_SIGNING_KEY when set (CI), else the
-/// key file.
+/// next to it. An explicit `--key` wins; otherwise $HOUSTON_SIGNING_KEY when
+/// set (CI), else the default key file. The environment used to win over the
+/// flag, so a stale variable in the shell silently signed with the wrong key.
 ///
 /// `--tag` is REQUIRED because the tag goes into the signed comment: without it
 /// a signed checksum file could be lifted into a different release, and its
@@ -431,32 +538,27 @@ pub fn keygen(args: &[String]) -> anyhow::Result<()> {
 /// better to fail here than at every user's machine.
 pub fn sign(args: &[String]) -> anyhow::Result<()> {
     use houston_core::update as up;
-    let flags = ["--key", "--tag"];
-    let positional: Vec<&String> = args
-        .iter()
-        .enumerate()
-        .filter(|(i, a)| {
-            !a.starts_with("--") && !args.get(i.wrapping_sub(1)).is_some_and(|p| flags.contains(&p.as_str()))
-        })
-        .map(|(_, a)| a)
-        .collect();
-    let file = positional
-        .first()
-        .ok_or_else(|| anyhow!("usage: houston sign <file> --tag <release> [--key <secret-key-path>]"))?;
-    let tag = args
-        .iter()
-        .position(|a| a == "--tag")
-        .and_then(|i| args.get(i + 1))
-        .ok_or_else(|| anyhow!("--tag <release> is required: the signature must name the release it authorises"))?;
-    let key_arg = args.iter().position(|a| a == "--key").and_then(|i| args.get(i + 1));
-
-    let secret = match std::env::var("HOUSTON_SIGNING_KEY") {
-        Ok(v) if !v.trim().is_empty() => v,
-        _ => {
-            let p = key_arg.map(PathBuf::from).unwrap_or_else(|| default_key_dir().join("houston.key"));
-            std::fs::read_to_string(&p)
-                .with_context(|| format!("reading the secret key at {} (run `houston keygen` first)", p.display()))?
-        }
+    let a = args::parse(
+        args,
+        &Spec {
+            usage: "houston sign <file> --tag <release> [--key <secret-key-path>]",
+            switches: &[],
+            options: &[&["--tag"], &["--key"]],
+            positional: (1, 1),
+        },
+    )?;
+    let file = &a.positional()[0];
+    let tag = a.value("--tag").ok_or_else(|| {
+        args::usage_error("--tag <release> is required: the signature must name the release it authorises")
+    })?;
+    let read_key = |p: PathBuf| {
+        std::fs::read_to_string(&p)
+            .with_context(|| format!("reading the secret key at {} (run `houston keygen` first)", p.display()))
+    };
+    let secret = match (a.value("--key"), std::env::var("HOUSTON_SIGNING_KEY")) {
+        (Some(k), _) => read_key(PathBuf::from(k))?,
+        (None, Ok(v)) if !v.trim().is_empty() => v,
+        (None, _) => read_key(default_key_dir().join("houston.key"))?,
     };
 
     let path = PathBuf::from(file);
@@ -482,26 +584,25 @@ pub fn sign(args: &[String]) -> anyhow::Result<()> {
 /// for a user checking a download by hand.
 pub fn verify(args: &[String]) -> anyhow::Result<()> {
     use houston_core::update as up;
-    let flags = ["--pubkey", "--tag"];
-    let positional: Vec<&String> = args
-        .iter()
-        .enumerate()
-        .filter(|(i, a)| {
-            !a.starts_with("--") && !args.get(i.wrapping_sub(1)).is_some_and(|p| flags.contains(&p.as_str()))
-        })
-        .map(|(_, a)| a)
-        .collect();
-    let file = positional.first().ok_or_else(|| {
-        anyhow!("usage: houston verify <file> [<file>.minisig] [--tag <release>] [--pubkey <line|path>]")
-    })?;
+    let a = args::parse(
+        args,
+        &Spec {
+            usage: "houston verify <file> [<file>.minisig] [--tag <release>] [--pubkey <line|path>]",
+            switches: &[],
+            options: &[&["--tag"], &["--pubkey"]],
+            positional: (1, 2),
+        },
+    )?;
+    let positional = a.positional();
+    let file = &positional[0];
     let sig_path = positional
         .get(1)
         .map(|s| PathBuf::from(s.as_str()))
         .unwrap_or_else(|| PathBuf::from(format!("{file}.minisig")));
 
     // A pubkey argument may be the base64 line itself or a path to a .pub file.
-    let pubkey = match args.iter().position(|a| a == "--pubkey").and_then(|i| args.get(i + 1)) {
-        Some(v) => std::fs::read_to_string(v).unwrap_or_else(|_| v.clone()),
+    let pubkey = match a.value("--pubkey") {
+        Some(v) => std::fs::read_to_string(v).unwrap_or_else(|_| v.to_string()),
         None => up::trusted_pubkey(),
     };
     if pubkey.trim().is_empty() {
@@ -517,9 +618,9 @@ pub fn verify(args: &[String]) -> anyhow::Result<()> {
     // a mismatched release read as "OK — …" followed by a contradiction. In a
     // verification command that is worse than terse: a skimmed OK is the whole
     // reason someone runs it.
-    let want_tag = args.iter().position(|a| a == "--tag").and_then(|i| args.get(i + 1));
+    let want_tag = a.value("--tag");
     let tag_line = match (want_tag, up::signed_tag(&comment)) {
-        (Some(want), Some(got)) if &got == want => format!("tag: {got} (matches)"),
+        (Some(want), Some(got)) if got == want => format!("tag: {got} (matches)"),
         (Some(want), Some(got)) => return Err(anyhow!("signature names release {got}, expected {want}")),
         (Some(want), None) => {
             return Err(anyhow!("signature names no release, so it cannot authorise {want} — re-sign with --tag"))
@@ -805,11 +906,25 @@ pub fn usage_cmd(args: &[String]) -> anyhow::Result<()> {
     if do_pick {
         return explain_pick(&accs);
     }
+    // The refresh's verdict, turned into the exit code AFTER the table is
+    // printed: a refresh where every probe failed (or a forced one that never
+    // got to run) used to exit 0, so the keepalive task and the rate-limit
+    // hook could not tell that nothing had been kept alive.
+    let mut refresh_failed: Option<String> = None;
     if do_refresh {
+        use houston_core::usage::{self, RefreshOutcome};
         // 6s: nothing is waiting on this, and a probe that gives up too early
         // leaves the account reading as "off" for a whole interval.
-        let ttl = if force { std::time::Duration::ZERO } else { STATUSLINE_TTL };
-        houston_core::usage::refresh(&accs, ttl, std::time::Duration::from_secs(6));
+        let timeout = std::time::Duration::from_secs(6);
+        let outcome = if force { usage::force_refresh(&accs, timeout) } else { usage::refresh(&accs, STATUSLINE_TTL, timeout) };
+        refresh_failed = match outcome {
+            o if o.all_failed() => Some("every probe failed".into()),
+            RefreshOutcome::Busy if force => Some(format!(
+                "another refresh held the lock for {}s; nothing was re-probed",
+                usage::FORCE_LOCK_WAIT.as_secs()
+            )),
+            _ => None,
+        };
     }
     let util = houston_core::usage::read_utilization(&accs);
     let now = std::time::SystemTime::now()
@@ -827,7 +942,10 @@ pub fn usage_cmd(args: &[String]) -> anyhow::Result<()> {
             })
             .collect();
         println!("{}", serde_json::to_string_pretty(&rows)?);
-        return Ok(());
+        return match refresh_failed {
+            Some(why) => Err(anyhow!("usage --refresh: {why}")),
+            None => Ok(()),
+        };
     }
     println!("{:<16} {:>6} {:>6}  RESETS", "ID", "5H", "7D");
     for u in &util {
@@ -837,7 +955,7 @@ pub fn usage_cmd(args: &[String]) -> anyhow::Result<()> {
             // knew which and the cache was throwing it away.
             let why = if u.err.is_empty() { "no reading yet — run `houston usage --refresh`".into() } else { u.err.clone() };
             println!("{:<16} {:>6} {:>6}  {why}", u.id, "-", "-");
-            if u.err.contains("re-login") || u.err.contains("not logged in") {
+            if u.needs_login() {
                 println!("{:<16} {:>14}  → houston run -a {} …then /login inside claude", "", "", u.id);
             }
             continue;
@@ -851,7 +969,10 @@ pub fn usage_cmd(args: &[String]) -> anyhow::Result<()> {
     if !do_refresh && houston_core::usage::is_stale(&accs, STATUSLINE_TTL) {
         println!("\n(cached values are past their TTL; `houston usage --refresh` re-probes)");
     }
-    Ok(())
+    match refresh_failed {
+        Some(why) => Err(anyhow!("usage --refresh: {why}")),
+        None => Ok(()),
+    }
 }
 
 // ------------------------------------------------------------------- hooks --
@@ -934,10 +1055,18 @@ pub fn hook_cmd(args: &[String]) -> anyhow::Result<()> {
 /// forever" and Claude's default, and this needs to take any number.
 pub fn retention_cmd(args: &[String]) -> anyhow::Result<()> {
     use houston_core::claude_settings as cs;
+    let a = args::parse(
+        args,
+        &Spec {
+            usage: "houston retention [--keep <days> | --default] [--yes]",
+            switches: &[&["--default"], &["--yes", "-y"]],
+            options: &[&["--keep"]],
+            positional: (0, 0),
+        },
+    )?;
+    let keep = a.value("--keep");
+    let to_default = a.flag("--default");
     let accs = accounts::load().unwrap_or_default();
-
-    let keep = args.iter().position(|a| a == "--keep").and_then(|i| args.get(i + 1));
-    let to_default = args.iter().any(|a| a == "--default");
 
     // Report first, always: see what is being acted on before acting.
     let before = cs::retention(&accs);
@@ -957,13 +1086,26 @@ pub fn retention_cmd(args: &[String]) -> anyhow::Result<()> {
         return Ok(());
     }
     if keep.is_some() && to_default {
-        return Err(anyhow!("--keep and --default ask for opposite things"));
+        return Err(args::usage_error("--keep and --default ask for opposite things"));
     }
 
     let target = match keep {
-        Some(s) => Some(s.parse::<i64>().map_err(|_| anyhow!("--keep wants a number of days, not {s:?}"))?),
+        Some(s) => Some(s.parse::<i64>().map_err(|_| args::usage_error(format!("--keep wants a number of days, not {s:?}")))?),
         None => None,
     };
+    // Claude deletes what is past the limit at its next start, so a lower limit
+    // IS a deletion. Ask for it to be said explicitly when it would reach
+    // conversations that are safe today.
+    let would = cs::history(target.unwrap_or(cs::DEFAULT_CLEANUP_DAYS));
+    if needs_confirmation(hist.at_risk, would.at_risk) && !a.flag("--yes") {
+        return Err(anyhow!(
+            "{} days would put {} conversation(s) past the limit ({} today); Claude deletes them at its next start.\n\
+             Nothing was written. Re-run with --yes if that is what you want.",
+            target.unwrap_or(cs::DEFAULT_CLEANUP_DAYS),
+            would.at_risk,
+            hist.at_risk
+        ));
+    }
     println!("\nwriting every config dir (accounts + ~/.claude when it holds transcripts):");
     for (place, res) in cs::set_cleanup_period(&accs, target) {
         match res {
@@ -983,6 +1125,13 @@ pub fn retention_cmd(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether a retention change needs `--yes`: it does when it would put MORE
+/// conversations past the limit than are already there. Raising the limit, or
+/// re-setting the current one, never does.
+fn needs_confirmation(at_risk_now: usize, at_risk_after: usize) -> bool {
+    at_risk_after > at_risk_now
+}
+
 // ---------------------------------------------------------------- compat --
 
 /// `houston compat [--json]` — the assumptions Houston makes about Claude Code,
@@ -994,7 +1143,11 @@ pub fn retention_cmd(args: &[String]) -> anyhow::Result<()> {
 /// re-verify, and doctor's job is to tell you that you need it.
 pub fn compat_cmd(args: &[String]) -> anyhow::Result<()> {
     use houston_core::compat;
-    let json = args.iter().any(|a| a == "--json");
+    let json = args::parse(
+        args,
+        &Spec { usage: "houston compat [--json]", switches: &[&["--json"]], options: &[], positional: (0, 0) },
+    )?
+    .flag("--json");
     let rep = compat::check();
 
     if json {
@@ -1003,7 +1156,7 @@ pub fn compat_cmd(args: &[String]) -> anyhow::Result<()> {
             "installed": rep.installed.map(|v| v.to_string()),
             "drift": format!("{:?}", rep.drift).to_lowercase(),
             "wantsAttention": rep.wants_attention(),
-            "assumptions": compat::ASSUMPTIONS
+            "assumptions": compat::assumptions()
                 .iter()
                 .map(|a| serde_json::json!({ "surface": a.surface, "assumption": a.assumption, "recheck": a.recheck }))
                 .collect::<Vec<_>>(),
@@ -1014,7 +1167,7 @@ pub fn compat_cmd(args: &[String]) -> anyhow::Result<()> {
     }
 
     println!("{rep}\n");
-    for a in compat::ASSUMPTIONS {
+    for a in compat::assumptions() {
         println!("  {}", a.surface);
         println!("      assumes:  {}", a.assumption);
         println!("      recheck:  {}", a.recheck);
@@ -1032,6 +1185,13 @@ pub fn compat_cmd(args: &[String]) -> anyhow::Result<()> {
 /// accounts, like `mcp` and `plugin`.
 pub fn hooks_cmd(args: &[String]) -> anyhow::Result<()> {
     use houston_core::hooks;
+    const USAGE: &str = "houston hooks [status | install | uninstall]";
+    // Subcommands take nothing further; checked before anything is written.
+    args::parse(args.get(1..).unwrap_or_default(), &Spec { usage: USAGE, switches: &[], options: &[], positional: (0, 0) })?;
+    if matches!(args.first().map(String::as_str), Some("--help") | Some("-h")) {
+        println!("usage: {USAGE}");
+        return Ok(());
+    }
     let accs = accounts::load().unwrap_or_default();
     if accs.is_empty() {
         return Err(anyhow!("no accounts registered"));
@@ -1081,7 +1241,7 @@ pub fn hooks_cmd(args: &[String]) -> anyhow::Result<()> {
             println!("they fire per tool call, which would mean a Houston process per tool call.");
             Ok(())
         }
-        Some(other) => Err(anyhow!("unknown: houston hooks {other} (try status | install | uninstall)")),
+        Some(other) => Err(args::usage_error(format!("unknown: houston hooks {other}\nusage: {USAGE}"))),
     }
 }
 
@@ -1104,9 +1264,23 @@ fn report(rep: &houston_core::hooks::Report) {
 /// line without Houston ever executing anything at render time.
 pub fn segment_cmd(args: &[String]) -> anyhow::Result<()> {
     use houston_core::segments;
+    const USAGE: &str = "houston segment [ls | set <name> <text> | rm <name>]";
+    // A segment NAME is never a flag (`segment set --help` would write a file
+    // called --help.txt); the text after it is free-form and left alone.
+    if let Some(n) = args.get(1).filter(|n| n.starts_with('-')) {
+        if matches!(n.as_str(), "--help" | "-h") {
+            println!("usage: {USAGE}");
+            return Err(args::Exit(0).into());
+        }
+        return Err(args::usage_error(format!("a segment name cannot start with '-': {n:?}\nusage: {USAGE}")));
+    }
     match args.first().map(String::as_str) {
+        Some("--help") | Some("-h") => {
+            println!("usage: {USAGE}");
+            Ok(())
+        }
         Some("set") => {
-            let name = args.get(1).ok_or_else(|| anyhow!("usage: houston segment set <name> <text>"))?;
+            let name = args.get(1).ok_or_else(|| args::usage_error("usage: houston segment set <name> <text>"))?;
             // Everything after the name is the text, so it needs no quoting.
             let text = args[2..].join(" ");
             if text.trim().is_empty() {
@@ -1131,7 +1305,8 @@ pub fn segment_cmd(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         Some("rm") | Some("remove") => {
-            let name = args.get(1).ok_or_else(|| anyhow!("usage: houston segment rm <name>"))?;
+            let a = args::parse(&args[1..], &Spec { usage: "houston segment rm <name>", switches: &[], options: &[], positional: (1, 1) })?;
+            let name = &a.positional()[0];
             let path = segments::path_of(name);
             match std::fs::remove_file(&path) {
                 Ok(()) => println!("removed {}", path.display()),
@@ -1141,6 +1316,7 @@ pub fn segment_cmd(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         None | Some("ls") | Some("list") => {
+            args::parse(args.get(1..).unwrap_or_default(), &Spec { usage: USAGE, switches: &[], options: &[], positional: (0, 0) })?;
             let cfg = Config::load();
             let specs = cfg.segment_specs();
             println!("segments dir: {}", segments::dir().display());
@@ -1178,7 +1354,7 @@ pub fn segment_cmd(args: &[String]) -> anyhow::Result<()> {
             }
             Ok(())
         }
-        Some(other) => Err(anyhow!("unknown: houston segment {other} (try ls | set | rm)")),
+        Some(other) => Err(args::usage_error(format!("unknown: houston segment {other}\nusage: {USAGE}"))),
     }
 }
 
@@ -1198,8 +1374,17 @@ fn print_segment_config_hint(name: &str) {
 /// claude costs ~1.2 s, so it happens on `--refresh`, when there is no cache yet,
 /// or in the background. `--refresh` is also what the `session-start` hook spawns.
 pub fn live_cmd(args: &[String]) -> anyhow::Result<()> {
-    let as_json = args.iter().any(|a| a == "--json");
-    let force = args.iter().any(|a| a == "--refresh");
+    let a = args::parse(
+        args,
+        &Spec {
+            usage: "houston live [--json] [--refresh]",
+            switches: &[&["--json"], &["--refresh"]],
+            options: &[],
+            positional: (0, 0),
+        },
+    )?;
+    let as_json = a.flag("--json");
+    let force = a.flag("--refresh");
     let (cached, age) = houston_core::agents::read_cached();
     // No cache yet means a first run, and answering "nothing is live" from an
     // absent cache would be a lie rather than a stale truth.
@@ -1241,21 +1426,21 @@ pub fn live_cmd(args: &[String]) -> anyhow::Result<()> {
 /// why" is readable at a glance; `--json` is for anything that wants to process
 /// it.
 pub fn journal_cmd(args: &[String]) -> anyhow::Result<()> {
-    let mut n = 20usize;
-    let mut session: Option<String> = None;
-    let as_json = args.iter().any(|a| a == "--json");
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--tail" | "-n" => {
-                if let Some(v) = it.next() {
-                    n = v.parse().map_err(|_| anyhow!("--tail wants a number, got {v:?}"))?;
-                }
-            }
-            "--session" | "-s" => session = it.next().cloned(),
-            _ => {}
-        }
-    }
+    let a = args::parse(
+        args,
+        &Spec {
+            usage: "houston journal [--tail N] [--session <id>] [--json]",
+            switches: &[&["--json"]],
+            options: &[&["--tail", "-n"], &["--session", "-s"]],
+            positional: (0, 0),
+        },
+    )?;
+    let as_json = a.flag("--json");
+    let session = a.value("--session").map(str::to_string);
+    let n: usize = match a.value("--tail") {
+        Some(v) => v.parse().map_err(|_| args::usage_error(format!("--tail wants a number, got {v:?}")))?,
+        None => 20,
+    };
 
     let mut rows = houston_core::journal::read_all();
     if let Some(s) = &session {
@@ -1556,6 +1741,17 @@ mod tests {
         assert!(!styled.contains('█') && !styled.contains('░'), "{styled}");
         assert!(styled.contains(&format!("{}100%", sl_fg(level_code(100.0)))), "the number carries the colour");
         assert!(styled.contains("↻ 3h"));
+    }
+
+    /// `retention --keep 1` deleted history with no confirmation even with
+    /// hundreds of conversations past the new limit.
+    #[test]
+    fn lowering_retention_into_history_needs_a_yes() {
+        assert!(needs_confirmation(0, 22), "a change that reaches safe conversations must be confirmed");
+        assert!(needs_confirmation(3, 22), "more at risk than today is still a deletion");
+        assert!(!needs_confirmation(22, 22), "re-setting the same limit deletes nothing new");
+        assert!(!needs_confirmation(22, 0), "raising the limit only saves conversations");
+        assert!(!needs_confirmation(0, 0));
     }
 
     #[test]

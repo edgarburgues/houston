@@ -36,7 +36,9 @@ pub const REFRESH_INTERVAL_SECS: u64 = 60;
 /// Claude's default retention when `cleanupPeriodDays` is unset.
 pub const DEFAULT_CLEANUP_DAYS: i64 = 30;
 
-fn settings_path(a: &Account) -> Option<PathBuf> {
+/// An account's `settings.json`. The one copy in the crate for the keys Houston
+/// edits (`policy` uses it too); `fleet` still has its own.
+pub(crate) fn settings_path(a: &Account) -> Option<PathBuf> {
     Some(a.resolve_config_dir()?.join("settings.json"))
 }
 
@@ -56,6 +58,11 @@ pub enum StatusLine {
     /// Houston's line, with the refresh interval it declares (None = only
     /// event-driven updates, so an idle session goes stale).
     Ours { refresh: Option<u64> },
+    /// Houston's line with a `refreshInterval` Claude does not accept — not a
+    /// whole number, or below the minimum of 1 (`"60"`, `0`, `1.5`). Reported,
+    /// never overwritten: somebody typed it, and a value is a decision even
+    /// when it is a wrong one.
+    BadRefresh(String),
 }
 
 impl std::fmt::Display for StatusLine {
@@ -69,6 +76,11 @@ impl std::fmt::Display for StatusLine {
                 write!(f, "houston statusline, event-driven only (goes stale while idle)")
             }
             StatusLine::Ours { refresh: Some(n) } => write!(f, "houston statusline, every {n}s"),
+            StatusLine::BadRefresh(v) => write!(
+                f,
+                "houston statusline with refreshInterval {v}, which Claude rejects (a whole number of \
+                 seconds, at least 1) — fix it by hand"
+            ),
         }
     }
 }
@@ -106,7 +118,16 @@ pub fn statusline_state(a: &Account) -> StatusLine {
             if !is_ours(cmd) {
                 return StatusLine::Foreign(if cmd.is_empty() { "no command".into() } else { cmd.to_string() });
             }
-            StatusLine::Ours { refresh: sl.get("refreshInterval").and_then(Value::as_u64) }
+            // Absent (or null) is "event-driven only" and fixable; present means
+            // somebody chose it, so a value Claude rejects is reported rather
+            // than mistaken for absent and overwritten.
+            match sl.get("refreshInterval") {
+                None | Some(Value::Null) => StatusLine::Ours { refresh: None },
+                Some(v) => match v.as_u64() {
+                    Some(n) if n >= 1 => StatusLine::Ours { refresh: Some(n) },
+                    _ => StatusLine::BadRefresh(v.to_string()),
+                },
+            }
         }
         Some(_) => StatusLine::Unreadable("statusLine is not an object".into()),
     }
@@ -521,7 +542,16 @@ fn set_cleanup_period_of(accs: &[&Account], days: Option<i64>) -> Vec<(String, R
             out.push((label, Err("no config dir".into())));
             continue;
         };
-        let before = cleanup_period_days(a);
+        // An unreadable file has no "before". Reading it as unset made `None`
+        // report "already" — success, on a file Claude cannot read either.
+        let before = match cleanup_period(a) {
+            Period::Set(d) => Some(d),
+            Period::Unset => None,
+            Period::SweepPaused(e) => {
+                out.push((label, Err(format!("settings.json unreadable, left alone: {e}"))));
+                continue;
+            }
+        };
         if before == days {
             out.push((label, Ok("already".into())));
             continue;
@@ -532,7 +562,7 @@ fn set_cleanup_period_of(accs: &[&Account], days: Option<i64>) -> Vec<(String, R
                 // less is asking for something the setting cannot mean.
                 Some(d) if d >= 1 => obj.insert("cleanupPeriodDays".into(), Value::from(d)),
                 Some(_) => return Err(std::io::Error::other("cleanupPeriodDays must be at least 1")),
-                None => obj.remove("cleanupPeriodDays"),
+                None => obj.shift_remove("cleanupPeriodDays"),
             };
             Ok(())
         });
@@ -637,8 +667,9 @@ pub fn retention_notice(r: &Retention, h: &History) -> Option<String> {
 /// The auto-memory directory Claude keeps beside the transcripts of a project.
 const MEMORY_DIR: &str = "memory";
 /// The release that stopped the sweep from reaching inside it. Named so the claim
-/// above carries its own evidence, and so `compat` has something to check.
-const MEMORY_EXCLUDED_SINCE: &str = "claude 2.1.228";
+/// above carries its own evidence; the number itself lives in `compat`, beside
+/// the assumption that states it, so the two cannot drift apart.
+const MEMORY_EXCLUDED_SINCE: &str = concat!("claude ", crate::compat::memory_excluded_since!());
 
 /// What the per-root ages actually say about whether the sweep is running.
 ///
@@ -850,6 +881,41 @@ mod tests {
         let bad = set_cleanup_period_of(&refs(&accs), Some(0));
         assert!(bad.iter().all(|(_, r)| r.is_err()), "{bad:?}");
         assert_eq!(cleanup_period_days(&accs[0]), None, "nothing was written");
+    }
+
+    /// "Back to the default" on a file nobody can read used to report
+    /// "already" — success, on the one account where nothing is as asked.
+    #[test]
+    fn resetting_retention_on_an_unreadable_file_is_an_error_not_already() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = acc_at(tmp.path(), "broken");
+        write_acc(&a, "{not json");
+        for days in [None, Some(3650)] {
+            let res = set_cleanup_period_of(&[&a], days);
+            assert!(matches!(&res[0].1, Err(e) if e.contains("unreadable")), "{days:?}: {res:?}");
+        }
+        assert_eq!(std::fs::read_to_string(Path::new(&a.config_dir).join("settings.json")).unwrap(), "{not json");
+    }
+
+    /// A refreshInterval somebody typed is a decision: one Claude rejects is
+    /// reported, not taken for absent and overwritten with 60.
+    #[test]
+    fn a_bad_refresh_interval_is_reported_not_overwritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        let a = acct(d);
+        for bad in [r#""60""#, "0", "1.5", "-5"] {
+            let body = format!(r#"{{"statusLine":{{"type":"command","command":"houston statusline","refreshInterval":{bad}}}}}"#);
+            write(d, &body);
+            let st = statusline_state(&a);
+            assert!(matches!(st, StatusLine::BadRefresh(_)), "{bad}: {st:?}");
+            assert!(!st.needs_fix());
+            assert!(ensure_statusline(&a).unwrap().is_none());
+            assert_eq!(std::fs::read_to_string(d.join("settings.json")).unwrap(), body, "{bad} was rewritten");
+        }
+        // null still means "not set", which is fixable.
+        write(d, r#"{"statusLine":{"type":"command","command":"houston statusline","refreshInterval":null}}"#);
+        assert_eq!(statusline_state(&a), StatusLine::Ours { refresh: None });
     }
 
     /// The runtime half of the guard that keeps `default_config_scope` off the

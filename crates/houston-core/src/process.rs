@@ -21,9 +21,66 @@ pub fn read_bounded(reader: impl Read, limit: usize) -> io::Result<Vec<u8>> {
 /// Capture stdout and stderr independently, with one deadline for the command
 /// and its pipes. Failure terminates the child tree and reaps the direct child.
 pub fn output(cmd: &mut Command, timeout: Duration, limit: usize) -> io::Result<Output> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    run(cmd, timeout, limit, true)
+}
+
+/// How long the output of a command that has exited may keep arriving when
+/// something it left behind still holds its pipes (`output_detached`).
+const DRAIN: Duration = Duration::from_millis(1500);
+
+/// `output` for a command whose job is to leave something running after it
+/// exits — `claude --bg`, which may have to START the background service the
+/// session lives in, as its own descendant.
+///
+/// `output` cannot run it: its kill-on-close job (Windows) and process-group
+/// kill (Unix) reach every descendant, and would take that service down the
+/// moment the command returned. Here nothing outlives the call by our hand: no
+/// job, a process group of its own (so a kill aimed at the caller's group does
+/// not reach it), and, on Windows, a breakaway from whatever job the CALLER is
+/// in when that job allows it. What is kept is the bound: the deadline and the
+/// output limit hold as in `output`, and on a timeout the direct child — only
+/// it — is killed and reaped.
+///
+/// A descendant that inherited the pipes would hold them open for as long as it
+/// lives, so once the command has exited its output is what arrived within
+/// `DRAIN`, rather than whatever arrives before the deadline.
+pub fn output_detached(cmd: &mut Command, timeout: Duration, limit: usize) -> io::Result<Output> {
+    run(cmd, timeout, limit, false)
+}
+
+/// A pipe's progress, sent by its reader thread.
+enum Piece {
+    Bytes(bool, Vec<u8>),
+    End(bool, io::Result<()>),
+}
+
+/// Forward a pipe in pieces, failing once it passes `limit`. Pieces rather
+/// than one buffer at EOF, so a caller that stops waiting for EOF
+/// (`output_detached`) still has what was said.
+fn forward(mut reader: impl Read, limit: usize, is_err: bool, tx: mpsc::Sender<Piece>) {
+    let mut total = 0usize;
+    let mut buf = [0u8; 8192];
+    let end = loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break Ok(()),
+            Ok(n) => {
+                total += n;
+                if total > limit {
+                    break Err(io::Error::other(format!("output exceeded {limit} bytes")));
+                }
+                if tx.send(Piece::Bytes(is_err, buf[..n].to_vec())).is_err() {
+                    return;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => break Err(e),
+        }
+    };
+    let _ = tx.send(Piece::End(is_err, end));
+}
+
+fn spawn(cmd: &mut Command, contain: bool) -> io::Result<Child> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -32,50 +89,80 @@ pub fn output(cmd: &mut Command, timeout: Duration, limit: usize) -> io::Result<
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000 | 0x0000_0004); // hidden, suspended until assigned to our job
-    }
-    let mut child = cmd.spawn()?;
-    #[cfg(windows)]
-    let job = match windows::Job::attach_and_resume(&child) {
-        Ok(job) => job,
-        Err(error) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error);
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        if contain {
+            // Suspended until it is assigned to our job.
+            cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+        } else {
+            cmd.creation_flags(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB);
+            match cmd.spawn() {
+                // A job that does not allow breakaway refuses the flag outright;
+                // staying in it is the best that is left.
+                Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => cmd.creation_flags(CREATE_NO_WINDOW),
+                other => return other,
+            };
         }
+    }
+    let _ = contain;
+    cmd.spawn()
+}
+
+fn run(cmd: &mut Command, timeout: Duration, limit: usize, contain: bool) -> io::Result<Output> {
+    let mut child = spawn(cmd, contain)?;
+    #[cfg(windows)]
+    let job = if contain {
+        match windows::Job::attach_and_resume(&child) {
+            Ok(job) => Some(job),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        }
+    } else {
+        None
     };
     let (tx, rx) = mpsc::channel();
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let err_tx = tx.clone();
-    std::thread::spawn(move || {
-        let _ = tx.send((false, read_bounded(stdout, limit)));
-    });
-    std::thread::spawn(move || {
-        let _ = err_tx.send((true, read_bounded(stderr, limit)));
-    });
+    std::thread::spawn(move || forward(stdout, limit, false, tx));
+    std::thread::spawn(move || forward(stderr, limit, true, err_tx));
     let deadline = Instant::now() + timeout;
     let result = (|| {
-        let (mut stdout, mut stderr, mut status) = (None, None, None);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let (mut out_end, mut err_end) = (false, false);
+        let mut status = None;
+        let mut exited_at: Option<Instant> = None;
         loop {
-            while let Ok((is_err, bytes)) = rx.try_recv() {
-                if is_err {
-                    stderr = Some(bytes?);
-                } else {
-                    stdout = Some(bytes?);
+            while let Ok(piece) = rx.try_recv() {
+                match piece {
+                    Piece::Bytes(false, b) => out.extend_from_slice(&b),
+                    Piece::Bytes(true, b) => err.extend_from_slice(&b),
+                    Piece::End(is_err, end) => {
+                        end?;
+                        if is_err {
+                            err_end = true;
+                        } else {
+                            out_end = true;
+                        }
+                    }
                 }
             }
             if status.is_none() {
                 status = child.try_wait()?;
+                if status.is_some() {
+                    exited_at = Some(Instant::now());
+                }
             }
-            if let (Some(status), Some(stdout), Some(stderr)) =
-                (status, stdout.as_ref(), stderr.as_ref())
-            {
-                return Ok(Output {
-                    status,
-                    stdout: stdout.clone(),
-                    stderr: stderr.clone(),
-                });
+            if let Some(status) = status {
+                let drained = !contain && exited_at.is_some_and(|t| t.elapsed() >= DRAIN);
+                if (out_end && err_end) || drained {
+                    return Ok(Output { status, stdout: out, stderr: err });
+                }
             }
             if Instant::now() >= deadline {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "command timed out"));
@@ -83,10 +170,17 @@ pub fn output(cmd: &mut Command, timeout: Duration, limit: usize) -> io::Result<
             std::thread::sleep(Duration::from_millis(10));
         }
     })();
-    // Closing the job terminates descendants even when their parent has exited.
-    #[cfg(windows)]
-    drop(job);
-    kill_tree(&mut child);
+    if contain {
+        // Closing the job terminates descendants even when their parent has exited.
+        #[cfg(windows)]
+        drop(job);
+        kill_tree(&mut child);
+    } else {
+        // Only the direct child, and only if it is still there: what it left
+        // running is the point of the call.
+        let _ = child.kill();
+        let _ = child.wait();
+    }
     result
 }
 
@@ -130,6 +224,18 @@ mod tests {
                 let _ = child.kill();
                 let _ = child.wait();
             }
+            return;
+        }
+        if mode == "daemon" {
+            // What `claude --bg` may do: start something that outlives it (and
+            // that inherited its pipes), say so, and exit.
+            let _child = fixture("sleep").spawn().unwrap();
+            let path = std::env::var("HOUSTON_PROCESS_PID").unwrap();
+            let until = Instant::now() + Duration::from_secs(5);
+            while !std::path::Path::new(&path).exists() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            println!("backgrounded");
             return;
         }
         if mode == "sleep" {
@@ -184,6 +290,65 @@ mod tests {
                 assert_eq!(state, WAIT_OBJECT_0, "orphaned descendant survived");
             }
         }
+    }
+
+    fn alive(pid: &str) -> bool {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let out = Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+                .creation_flags(0x0800_0000)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).contains(pid)
+        }
+        #[cfg(unix)]
+        Command::new("kill").args(["-0", pid]).stderr(Stdio::null()).status().unwrap().success()
+    }
+
+    fn kill_pid(pid: &str) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let _ = Command::new("taskkill").args(["/F", "/PID", pid]).creation_flags(0x0800_0000).output();
+        }
+        #[cfg(unix)]
+        let _ = Command::new("kill").args(["-9", pid]).status();
+    }
+
+    /// B3: what a detached command leaves running survives the call, its
+    /// answer still comes back although the survivor holds the pipes, and the
+    /// call does not wait for the deadline to give it.
+    #[test]
+    fn a_detached_command_leaves_its_descendants_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join("descendant-pid");
+        let mut cmd = fixture("daemon");
+        cmd.env("HOUSTON_PROCESS_PID", &pid_path);
+        let start = Instant::now();
+        let out = output_detached(&mut cmd, Duration::from_secs(30), 64 << 10).unwrap();
+        let pid = std::fs::read_to_string(&pid_path).unwrap();
+        let survived = alive(&pid);
+        kill_pid(&pid);
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("backgrounded"), "{out:?}");
+        assert!(start.elapsed() < Duration::from_secs(20), "the held pipes must not hold the call");
+        assert!(survived, "the service the command started was killed with it");
+    }
+
+    #[test]
+    fn a_detached_command_is_still_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join("pid");
+        let mut cmd = fixture("sleep");
+        cmd.env("HOUSTON_PROCESS_PID", &pid_path);
+        let err = output_detached(&mut cmd, Duration::from_secs(1), 4096).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let pid = std::fs::read_to_string(pid_path).expect("child reached its sleep");
+        assert!(!alive(&pid), "the direct child is killed on a timeout");
+        let err = output_detached(&mut fixture("flood"), Duration::from_secs(10), 1024).unwrap_err();
+        assert!(err.to_string().contains("exceeded"), "{err}");
     }
 
     #[test]

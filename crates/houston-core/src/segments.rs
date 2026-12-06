@@ -28,6 +28,9 @@ use std::time::{Duration, SystemTime};
 /// Longest a segment may be, in characters, unless its config says otherwise.
 pub const DEFAULT_MAX_CHARS: usize = 24;
 
+/// Most bytes ever read from a segment file.
+const MAX_READ_BYTES: u64 = 4096;
+
 pub fn dir() -> PathBuf {
     store_dir().join("segments")
 }
@@ -64,8 +67,13 @@ pub fn read(spec: &Spec) -> Option<String> {
             return None;
         }
     }
-    let raw = std::fs::read_to_string(&path).ok()?;
-    let text = sanitize(&raw, spec.max_chars);
+    // Bounded read: only the first line is ever shown, so a producer that wrote
+    // megabytes (or a file that is not a segment at all) costs at most this much
+    // on every render. A cut through a multi-byte char degrades to U+FFFD.
+    use std::io::Read;
+    let mut raw = Vec::new();
+    std::fs::File::open(&path).ok()?.take(MAX_READ_BYTES).read_to_end(&mut raw).ok()?;
+    let text = sanitize(&String::from_utf8_lossy(&raw), spec.max_chars);
     (!text.is_empty()).then_some(text)
 }
 
@@ -78,74 +86,13 @@ pub fn read_all(specs: &[Spec]) -> Vec<String> {
 /// Make untrusted text safe to print on one shared line.
 ///
 /// - **First line only.** A multi-line file must not break the one-line contract.
-/// - **No escape sequences.** ESC and everything up to a sequence terminator go,
-///   so a segment cannot colour, move the cursor, or clear the screen.
-/// - **No control characters.** Tabs become spaces; the rest are dropped.
+/// - **No escape sequences, controls or bidi overrides** — `text::sanitize_line`,
+///   the one sanitizer for untrusted text, so a segment cannot colour, move the
+///   cursor, clear the screen, or reorder what it says.
 /// - **Capped length**, char-safe, with `…` to show that it was cut.
 pub fn sanitize(raw: &str, max_chars: usize) -> String {
     let first = raw.lines().next().unwrap_or("");
-    let mut out = String::with_capacity(first.len());
-    let mut chars = first.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' {
-            // Drop the whole escape sequence. The shapes, from the ANSI/ECMA-48
-            // split — getting this wrong is easy in a way that LEAKS: a first
-            // attempt stopped at the first byte in @..~, which is the CSI
-            // introducer `[` itself, so `ESC[31m` printed "31m".
-            match chars.peek().copied() {
-                // String sequences (OSC, DCS, PM, APC): terminated by BEL or ST.
-                Some(']') | Some('P') | Some('X') | Some('^') | Some('_') => loop {
-                    match chars.next() {
-                        // BEL terminates. So does ST, which is ESC followed by a
-                        // backslash — the backslash has to go with it, or it
-                        // prints. (A backslash NOT after ESC is payload, and
-                        // treating it as a terminator would leak the rest.)
-                        Some('\u{7}') | None => break,
-                        Some('\u{1b}') => {
-                            if chars.peek() == Some(&'\\') {
-                                chars.next();
-                            }
-                            break;
-                        }
-                        Some(_) => {}
-                    }
-                },
-                // CSI: introducer, then parameters/intermediates, then one final
-                // byte in @..~.
-                Some('[') => {
-                    chars.next();
-                    while chars.peek().is_some_and(|p| ('\u{20}'..='\u{3f}').contains(p)) {
-                        chars.next();
-                    }
-                    chars.next();
-                }
-                // ESC + intermediates + final (e.g. `ESC ( B`, charset select).
-                Some(p) if ('\u{20}'..='\u{2f}').contains(&p) => {
-                    while chars.peek().is_some_and(|p| ('\u{20}'..='\u{2f}').contains(p)) {
-                        chars.next();
-                    }
-                    chars.next();
-                }
-                // Any other two-character escape.
-                Some(_) => {
-                    chars.next();
-                }
-                // A trailing lone ESC: nothing left to drop.
-                None => {}
-            }
-            continue;
-        }
-        if c == '\t' {
-            out.push(' ');
-            continue;
-        }
-        // Drop C0 controls and DEL. Everything printable — including the block
-        // glyphs and arrows a segment will want — stays.
-        if (c as u32) < 0x20 || c == '\u{7f}' {
-            continue;
-        }
-        out.push(c);
-    }
+    let out = crate::text::sanitize_line(first);
     let out = out.trim();
     if out.chars().count() <= max_chars {
         return out.to_string();
@@ -201,6 +148,28 @@ mod tests {
         // Only the first line is ever used.
         assert_eq!(sanitize("first\nsecond\nthird", 24), "first");
         assert_eq!(sanitize("  padded  ", 24), "padded");
+    }
+
+    /// The 8-bit forms and bidi controls the first sanitizer let through: U+009B
+    /// is a CSI on its own, so dropping nothing left a live colour code.
+    #[test]
+    fn sanitize_drops_c1_sequences_and_bidi_overrides() {
+        assert_eq!(sanitize("a\u{9b}31mb", 24), "ab");
+        assert_eq!(sanitize("a\u{9d}0;pwned\u{9c}b", 24), "ab");
+        assert_eq!(sanitize("\u{202e}evil\u{202c}", 24), "evil");
+    }
+
+    #[test]
+    fn reading_is_bounded() {
+        let _g = crate::TEST_ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("HOUSTON_HOME", tmp.path()) };
+        std::fs::create_dir_all(dir()).unwrap();
+        // One endless line: only MAX_READ_BYTES of it may ever be read.
+        std::fs::write(path_of("big"), "x".repeat(1 << 20)).unwrap();
+        let spec = Spec { name: "big".into(), ttl: None, max_chars: usize::MAX };
+        assert_eq!(read(&spec).unwrap().len() as u64, MAX_READ_BYTES);
+        unsafe { std::env::remove_var("HOUSTON_HOME") };
     }
 
     #[test]

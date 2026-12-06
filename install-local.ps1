@@ -28,7 +28,12 @@ if (-not $NoBuild) {
     $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
     Push-Location $repo
     try {
-        cargo build --locked --release -p houston
+        # The `agentic-os` feature only where its code is in the tree: the
+        # public tree does not carry it, and turning the feature on there would
+        # ask for files that are not present.
+        $features = @()
+        if (Test-Path (Join-Path $repo 'crates\houston-core\src\os')) { $features = @('--features', 'agentic-os') }
+        cargo build --locked --release -p houston @features
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed; installation cancelled" }
     } finally { Pop-Location }
 }

@@ -55,23 +55,13 @@ pub fn global_commands() -> Vec<Command> {
         Command::core(&["enter"], "↵", "resume selected chat", "Chat", false),
         Command::core(&["o"], "o", "how this chat opens (model, worktree, …)", "Chat", false),
         Command::core(&["L"], "L", "recheck which chats are live", "Chat", false),
+        Command::core(&["R"], "R", "rescan the chat list", "Chat", false),
         Command::core(&["tab"], "tab", "next pane", "Navigate", false),
         Command::core(&["shift+tab"], "⇧tab", "previous pane", "Navigate", false),
         Command::core(&[":", "ctrl+p"], ":", "command palette", "System", true),
         Command::core(&["?"], "?", "help", "System", true),
         Command::core(&["q", "esc"], "q", "quit", "System", true),
     ]
-}
-
-/// A short, curated footer hint (hint-flagged commands only) — the full list
-/// lives in the `?` overlay, so the footer never collapses under plugins.
-pub fn footer_hint(commands: &[Command]) -> String {
-    commands
-        .iter()
-        .filter(|c| c.hint)
-        .map(|c| format!("{} {}", c.label, c.title))
-        .collect::<Vec<_>>()
-        .join(" · ")
 }
 
 /// Group commands for the overlay: core categories in first-appearance order,
@@ -134,16 +124,6 @@ pub fn fuzzy_score(query: &str, text: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn footer_hint_only_flagged() {
-        let cmds = vec![
-            Command::core(&["j"], "j", "move", "Navigate", false),
-            Command::core(&["?"], "?", "help", "System", true),
-            Command::core(&[":"], ":", "palette", "System", true),
-        ];
-        assert_eq!(footer_hint(&cmds), "? help · : palette");
-    }
 
     #[test]
     fn sections_core_first_then_widgets() {

@@ -70,10 +70,18 @@ fn push_root(roots: &mut Vec<PathBuf>, p: PathBuf) {
 
 /// Scan one root, reusing cached parses for unchanged transcripts when a
 /// cache is given. Subagent transcripts are excluded. Sorted most-recent first.
-pub fn scan_root(root: &Path, cache: Option<&mut Cache>) -> Vec<Mission> {
+///
+/// Every transcript whose logical key is already in `seen` is skipped. `seen`
+/// is shared across the roots of one scan, so a transcript reached through
+/// several junctioned roots is looked up, parsed and cached ONCE — not once per
+/// root, which was ×4 the cold-scan work and ×4 the cache entries.
+fn scan_root(root: &Path, cache: Option<&mut Cache>, seen: &mut HashSet<String>) -> Vec<Mission> {
     let mut missions = Vec::new();
     let mut cache = cache;
     walk(root, &mut |path| {
+        if !seen.insert(super::cache::logical_key(path)) {
+            return;
+        }
         let meta = fs::metadata(path).ok();
         if let (Some(c), Some(fi)) = (cache.as_deref_mut(), meta.as_ref()) {
             if let Some(m) = c.lookup(path, fi) {
@@ -122,10 +130,11 @@ pub fn scan_all() -> Vec<Mission> {
         roots = vec![home().join(".claude").join("projects")];
     }
     let mut cache = Cache::load();
+    let mut files = HashSet::new();
     let mut seen = HashSet::new();
     let mut all = Vec::new();
     for r in &roots {
-        for m in scan_root(r, Some(&mut cache)) {
+        for m in scan_root(r, Some(&mut cache), &mut files) {
             if seen.insert(m.key()) {
                 all.push(m);
             }
@@ -192,6 +201,34 @@ mod tests {
         }
     }
 
+    /// The shared store reached through every account's junction is the same
+    /// transcript under several roots. It must be parsed and cached once: the
+    /// real cache had 374 entries for 110 missions.
+    #[test]
+    fn a_transcript_under_several_roots_is_parsed_and_cached_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let roots: Vec<PathBuf> = ["shared", "acc-a", "acc-b"].iter().map(|r| tmp.path().join(r)).collect();
+        for (i, r) in roots.iter().enumerate() {
+            let d = r.join("C--proj");
+            fs::create_dir_all(&d).unwrap();
+            // Different bytes per root, so a second parse could not hide behind
+            // a cache hit: if it happens, it shows.
+            fs::write(d.join("s.jsonl"), format!("{{\"type\":\"ai-title\",\"aiTitle\":\"copy {i}\"}}\n")).unwrap();
+        }
+        let cache_path = tmp.path().join("cache.json");
+        let mut cache = Cache::load_from(cache_path.clone());
+        let mut seen = HashSet::new();
+        let mut got = Vec::new();
+        for r in &roots {
+            got.extend(scan_root(r, Some(&mut cache), &mut seen));
+        }
+        assert_eq!(got.len(), 1, "one mission, from the first root: {:?}", got.iter().map(|m| &m.path).collect::<Vec<_>>());
+        assert_eq!(got[0].title, "copy 0");
+        cache.save();
+        let disk: serde_json::Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+        assert_eq!(disk["entries"].as_object().unwrap().len(), 1, "one cache entry: {disk}");
+    }
+
     #[test]
     fn scan_root_finds_sorts_and_skips_subagents() {
         let tmp = tempfile::tempdir().unwrap();
@@ -212,7 +249,7 @@ mod tests {
         fs::create_dir_all(&sub).unwrap();
         fs::write(sub.join("agent.jsonl"), "{}\n").unwrap();
 
-        let ms = scan_root(tmp.path(), None);
+        let ms = scan_root(tmp.path(), None, &mut HashSet::new());
         assert_eq!(ms.len(), 2);
         assert_eq!(ms[0].id, "new"); // most recent first
         assert_eq!(ms[1].id, "old");

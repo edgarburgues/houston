@@ -13,10 +13,16 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
-      - run: rustup update stable
-      - run: rustup component add clippy
-      - uses: Swatinem/rust-cache@v2
+      # Actions are pinned to a commit, not a tag: a tag can be moved to other
+      # code after review. The comment says which release the commit is.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      # The compiler and clippy come from rust-toolchain.toml, the same pin a
+      # local build uses; `rustup toolchain install` with no argument installs it.
+      - name: Rust toolchain
+        run: rustup toolchain install && cargo clippy --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Tests with isolated application paths
         shell: pwsh
         run: ./packaging/Test.ps1

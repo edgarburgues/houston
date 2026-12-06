@@ -40,7 +40,17 @@ use crate::launch::claude_bin;
 ///
 /// Bump this ONLY after actually re-walking `ASSUMPTIONS` — its whole value is
 /// that it means "checked", not "probably fine".
-pub const VERIFIED_AGAINST: &str = "2.1.236";
+///
+/// 2.1.337, walked 2026-12-06, 101 releases after the previous check: flags
+/// from `claude --help`; `agents --json` keys, asked through each of the three
+/// accounts; a real `claude -p -n …` session in a new folder named with spaces,
+/// dots, parentheses and an ñ — its directory matched `pathenc`, its transcript
+/// carried `custom-title`/`agent-name`, `houston scan` listed it by that name,
+/// and SessionStart reached the journal; the status line payload, the
+/// statusLine schema, the StopFailure/Notification vocabularies and the policy
+/// keys read in the binary itself; retention from the `.claude` directory
+/// reference. `OS_ASSUMPTIONS` is NOT covered: see there.
+pub const VERIFIED_AGAINST: &str = "2.1.337";
 
 /// How long to wait for `claude --version`.
 ///
@@ -48,6 +58,16 @@ pub const VERIFIED_AGAINST: &str = "2.1.236";
 /// keystroke on, and the alternative to waiting is reporting "unknown" — the one
 /// answer that teaches nothing.
 pub const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The release whose cleanup sweep stopped reaching inside
+/// `projects/<proj>/memory/`. A macro so ONE literal feeds, through `concat!`,
+/// both the assumption below and the retention notice in `claude_settings`.
+macro_rules! memory_excluded_since {
+    () => {
+        "2.1.228"
+    };
+}
+pub(crate) use memory_excluded_since;
 
 /// One thing Houston takes for granted about Claude Code.
 pub struct Assumption {
@@ -73,6 +93,20 @@ pub const ASSUMPTIONS: &[Assumption] = &[
                   CLAUDE_CODE_PROJECT_DIR_NAME overrides the name and breaks the decode",
     },
     Assumption {
+        surface: "transcript record types (scan)",
+        assumption: "one JSON object per line with a top-level `type`. The scan reads: `user` and \
+                     `assistant` (message.content as a string or an array of {type,text,name} parts; \
+                     cwd, gitBranch, version, slug, timestamp, isMeta on the same line); \
+                     {\"type\":\"custom-title\",\"customTitle\":…} written by `-n` and `/rename`; \
+                     {\"type\":\"agent-name\",\"agentName\":…}; {\"type\":\"ai-title\",\"aiTitle\":…}; \
+                     {\"type\":\"last-prompt\",\"lastPrompt\":…}. Title precedence: custom-title, then \
+                     agent-name, then aiTitle, then the first prompt; the last record of each wins. \
+                     There is NO top-level sessionName/customName — an earlier parser read those and \
+                     never showed a single rename",
+        recheck: "/rename a chat, then `houston scan` must list it under the new name; and count the \
+                  `type` values of the newest transcript for kinds this list does not name",
+    },
+    Assumption {
         surface: "CLAUDE_CONFIG_DIR",
         assumption: "it moves settings, credentials, history and plugins wholesale, so one account \
                      per directory is a complete separation",
@@ -89,7 +123,8 @@ pub const ASSUMPTIONS: &[Assumption] = &[
         surface: "status line stdin payload",
         assumption: "model.display_name, context_window.used_percentage, and rate_limits.{five_hour, \
                      seven_day}.{used_percentage, resets_at} — each of the rate_limits windows \
-                     independently absent",
+                     independently absent, resets_at in unix seconds, and \
+                     context_window.used_percentage null until the first message",
         recheck: "the status line reference's JSON input table; every field Houston reads is optional \
                   in code, so a rename degrades to the cache instead of erroring",
     },
@@ -103,7 +138,9 @@ pub const ASSUMPTIONS: &[Assumption] = &[
         surface: "hook events and matchers",
         assumption: "SessionStart; StopFailure matched on `rate_limit` and `authentication_failed`; \
                      Notification matched on `auth_success`. StopFailure matchers are exact-match on \
-                     letters/digits/_ with `|` the only separator",
+                     letters/digits/_ with `|` the only separator. A plan limit still stops with \
+                     error `rate_limit`; `usage_limit_reached` is a separate apiError detail on the \
+                     same failure, not a StopFailure matcher",
         recheck: "open a chat, then `houston journal --tail 5` — a hook that stopped firing still \
                   reports as installed",
     },
@@ -116,9 +153,12 @@ pub const ASSUMPTIONS: &[Assumption] = &[
     },
     Assumption {
         surface: "cleanupPeriodDays",
-        assumption: "default 30, minimum 1; sweeps transcripts under projects/ but EXCLUDES \
-                     projects/<proj>/memory/ (since 2.1.228), and pauses entirely when a settings \
-                     file cannot be read or parsed",
+        assumption: concat!(
+            "default 30, minimum 1; sweeps transcripts under projects/ but EXCLUDES \
+             projects/<proj>/memory/ (since ",
+            memory_excluded_since!(),
+            "), and pauses entirely when a settings file cannot be read or parsed"
+        ),
         recheck: "the .claude directory reference, \"Cleaned up automatically\"",
     },
     Assumption {
@@ -128,6 +168,33 @@ pub const ASSUMPTIONS: &[Assumption] = &[
                   spelling when it updates the file (marketplace aliases do this)",
     },
 ];
+
+/// Assumptions only the Agentic OS relies on, so only a build with it lists
+/// them. `VERIFIED_AGAINST` does not vouch for these: each says which release it
+/// was walked on, because walking `--bg` means starting a real background
+/// session, and the OS is personal.
+#[cfg(feature = "agentic-os")]
+pub const OS_ASSUMPTIONS: &[Assumption] = &[Assumption {
+    surface: "claude --bg (background sessions, the OS kernel's processes)",
+    assumption: "`--bg -n <name> … <prompt>` returns at once printing `backgrounded · <short id> · \
+                 <name>`; refuses an untrusted cwd (home included); the session inherits the \
+                 launching environment (HOUSTON_OS_TASK); `agents --json --all` lists it with \
+                 `id` and `state` (done|failed) — but ONLY when asked through the account that \
+                 started it, as do `stop`/`rm`/`logs`; `stop` keeps the transcript. Walked by \
+                 hand on 2.1.310 — NOT re-walked on VERIFIED_AGAINST",
+    recheck: "houston os agent add/task add on a trusted folder, then `houston os tick` twice; \
+              the task must end `done` with its own id in the result",
+}];
+
+/// Every assumption this build relies on: `ASSUMPTIONS`, plus `OS_ASSUMPTIONS`
+/// when the Agentic OS is compiled in.
+pub fn assumptions() -> Vec<&'static Assumption> {
+    #[allow(unused_mut)]
+    let mut all: Vec<&'static Assumption> = ASSUMPTIONS.iter().collect();
+    #[cfg(feature = "agentic-os")]
+    all.extend(OS_ASSUMPTIONS.iter());
+    all
+}
 
 /// A Claude Code version, compared the only way that is meaningful here: as
 /// ordered numbers, not as a string.
@@ -140,10 +207,18 @@ impl Version {
     /// `claude --version` prints `2.1.236 (Claude Code)`, and the tail is not
     /// ours to depend on — a build suffix or a channel name appearing there must
     /// not turn a known version into an unknown one.
+    ///
+    /// The same goes for a pre-release or build suffix glued to the patch
+    /// (`2.1.300-beta`, `2.1.300+abc`): the leading digits of each component are
+    /// the version, and the suffix is ignored rather than making it Unknown.
     pub fn parse(s: &str) -> Option<Self> {
         let head = s.split_whitespace().next()?;
         let mut it = head.split('.');
-        let mut next = || it.next()?.parse::<u32>().ok();
+        let mut next = || {
+            let part = it.next()?;
+            let digits = &part[..part.find(|c: char| !c.is_ascii_digit()).unwrap_or(part.len())];
+            digits.parse::<u32>().ok()
+        };
         let (a, b, c) = (next()?, next()?, next()?);
         Some(Version(a, b, c))
     }
@@ -245,7 +320,7 @@ impl fmt::Display for Report {
             (Drift::Ahead, Some(i)) => write!(
                 f,
                 "claude {i}, verified against {v} — {} assumptions unchecked on this release; they fail SILENTLY, so \"it works\" is not evidence",
-                ASSUMPTIONS.len()
+                assumptions().len()
             ),
             (Drift::Behind, Some(i)) => write!(f, "claude {i} is OLDER than the verified {v} — a rollback, or another install earlier on PATH"),
             _ => write!(f, "could not read `claude --version` (verified against {v}) — is claude on PATH?"),
@@ -284,6 +359,16 @@ mod tests {
     }
 
     #[test]
+    fn a_prerelease_suffix_does_not_make_the_version_unknown() {
+        assert_eq!(Version::parse("2.1.300-beta"), Some(Version(2, 1, 300)));
+        assert_eq!(Version::parse("2.1.300-beta.2 (Claude Code)"), Some(Version(2, 1, 300)));
+        assert_eq!(Version::parse("2.1.300+build7"), Some(Version(2, 1, 300)));
+        // Still no guessing: a component with no leading digits is not a number.
+        assert_eq!(Version::parse("2.1.beta"), None);
+        assert_eq!(Version::parse("v2.1.300"), None);
+    }
+
+    #[test]
     fn drift_distinguishes_unknown_from_both_directions() {
         let v = verified().unwrap();
         assert_eq!(compare(Some(v)).drift, Drift::Verified);
@@ -300,11 +385,21 @@ mod tests {
     fn every_assumption_says_how_to_recheck_it() {
         // A list that names a surface without saying how to verify it is a list
         // nobody will walk. That is the only thing that makes this module useful.
-        for a in ASSUMPTIONS {
+        for a in assumptions() {
             assert!(!a.surface.trim().is_empty());
             assert!(!a.assumption.trim().is_empty(), "{}", a.surface);
             assert!(!a.recheck.trim().is_empty(), "{} has no recheck", a.surface);
         }
+    }
+
+    /// The public build has no Agentic OS, so its `compat` must not ask anyone to
+    /// re-walk `--bg`; the personal build must, because `VERIFIED_AGAINST` does
+    /// not cover it.
+    #[test]
+    fn the_bg_assumption_is_listed_only_with_the_os() {
+        let listed = assumptions().iter().any(|a| a.surface.contains("--bg"));
+        assert_eq!(listed, cfg!(feature = "agentic-os"));
+        assert!(!ASSUMPTIONS.iter().any(|a| a.surface.contains("--bg")), "--bg is back in the public list");
     }
 
     #[test]

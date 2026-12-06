@@ -97,9 +97,21 @@ pub enum LayoutNode {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LayoutChild {
     pub size: SizeSpec,
+    /// Show this child only when its split is at least this many cells long
+    /// along the split's direction (columns for a `row`, rows for a `col`).
+    /// Below that it takes no space and its siblings share what it would have
+    /// had. It is how a layout grows a column on an ultrawide monitor without
+    /// cramping a normal one: the extra pane is simply not there until it fits.
+    #[serde(default, rename = "showFrom", skip_serializing_if = "Option::is_none")]
+    pub show_from: Option<u16>,
     #[serde(flatten)]
     pub node: LayoutNode,
 }
+
+/// Width (columns) from which the basics preset's Missions tab adds its fourth
+/// column. A 1080p monitor full-screen is ~240 columns at a common font size;
+/// a 21:9 ultrawide is 320 and up. Below this the classic three columns stay.
+pub const ULTRAWIDE_FROM: u16 = 260;
 
 /// Colors are strings the TUI resolves: a name ("white", "darkgray", "gray",
 /// "black", "red"…) or an ANSI-256 index ("240"). Kept as strings in the
@@ -289,9 +301,9 @@ pub fn default_layout() -> LayoutNode {
     LayoutNode::Split {
         dir: Dir::Row,
         children: vec![
-            LayoutChild { size: SizeSpec::Fixed(20), node: pane("filters") },
-            LayoutChild { size: SizeSpec::Fill(1), node: pane("missions") },
-            LayoutChild { size: SizeSpec::Percent(42), node: pane("preview") },
+            LayoutChild { show_from: None, size: SizeSpec::Fixed(20), node: pane("filters") },
+            LayoutChild { show_from: None, size: SizeSpec::Fill(1), node: pane("missions") },
+            LayoutChild { show_from: None, size: SizeSpec::Percent(42), node: pane("preview") },
         ],
     }
 }
@@ -310,26 +322,35 @@ pub fn default_layout_basics() -> LayoutNode {
         children: vec![
             // Left column: filters on top, the quota bars pinned at the bottom.
             LayoutChild {
+                show_from: None,
                 size: SizeSpec::Fixed(22),
                 node: LayoutNode::Split {
                     dir: Dir::Col,
                     children: vec![
-                        LayoutChild { size: SizeSpec::Fill(1), node: pane("filters") },
-                        LayoutChild { size: SizeSpec::Fixed(7), node: pane("basics:quota") },
+                        LayoutChild { show_from: None, size: SizeSpec::Fill(1), node: pane("filters") },
+                        LayoutChild { show_from: None, size: SizeSpec::Fixed(7), node: pane("basics:quota") },
                     ],
                 },
             },
-            LayoutChild { size: SizeSpec::Fill(1), node: pane("missions") },
+            LayoutChild { show_from: None, size: SizeSpec::Fill(1), node: pane("missions") },
             // Right column: the preview, with a live git strip beneath it.
             LayoutChild {
+                show_from: None,
                 size: SizeSpec::Percent(42),
                 node: LayoutNode::Split {
                     dir: Dir::Col,
                     children: vec![
-                        LayoutChild { size: SizeSpec::Fill(1), node: pane("preview") },
-                        LayoutChild { size: SizeSpec::Fixed(4), node: pane("basics:git") },
+                        LayoutChild { show_from: None, size: SizeSpec::Fill(1), node: pane("preview") },
+                        LayoutChild { show_from: None, size: SizeSpec::Fixed(4), node: pane("basics:git") },
                     ],
                 },
+            },
+            // Ultrawide only: the accounts and their quota, beside the chats
+            // instead of a tab away. Absent below ULTRAWIDE_FROM columns.
+            LayoutChild {
+                size: SizeSpec::Fixed(48),
+                show_from: Some(ULTRAWIDE_FROM),
+                node: pane("basics:accounts"),
             },
         ],
     }
@@ -341,8 +362,8 @@ pub fn default_layout_focus() -> LayoutNode {
     LayoutNode::Split {
         dir: Dir::Row,
         children: vec![
-            LayoutChild { size: SizeSpec::Fill(1), node: pane("missions") },
-            LayoutChild { size: SizeSpec::Percent(55), node: pane("preview") },
+            LayoutChild { show_from: None, size: SizeSpec::Fill(1), node: pane("missions") },
+            LayoutChild { show_from: None, size: SizeSpec::Percent(55), node: pane("preview") },
         ],
     }
 }
@@ -580,6 +601,28 @@ mod tests {
         let json = serde_json::to_string(&default_layout_basics()).unwrap();
         assert!(json.contains("basics:quota"));
         assert!(json.contains("basics:git"));
+    }
+
+    /// `showFrom` is on the wire as camelCase, absent when unset (so every
+    /// existing layout serializes exactly as before), and survives a round trip.
+    #[test]
+    fn show_from_round_trips_and_is_absent_when_unset() {
+        let json = serde_json::to_string(&default_layout_basics()).unwrap();
+        assert_eq!(json.matches("showFrom").count(), 1, "{json}");
+        assert!(json.contains(&format!("\"showFrom\":{ULTRAWIDE_FROM}")), "{json}");
+        assert!(!serde_json::to_string(&default_layout()).unwrap().contains("showFrom"));
+
+        let back: LayoutNode = serde_json::from_str(&json).unwrap();
+        let LayoutNode::Split { children, .. } = back else { panic!("shape changed") };
+        let last = children.last().unwrap();
+        assert_eq!(last.show_from, Some(ULTRAWIDE_FROM));
+        assert!(matches!(&last.node, LayoutNode::Pane { widget, .. } if widget == "basics:accounts"));
+        assert!(children[..children.len() - 1].iter().all(|c| c.show_from.is_none()));
+
+        // The snippet the README gives, verbatim: the documented form must parse.
+        let readme = r#"{ "size": "48", "showFrom": 260, "type": "pane", "widget": "basics:accounts" }"#;
+        let c: LayoutChild = serde_json::from_str(readme).unwrap();
+        assert_eq!((c.size, c.show_from), (SizeSpec::Fixed(48), Some(260)));
     }
 
     #[test]

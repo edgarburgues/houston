@@ -127,17 +127,60 @@ impl Size {
 
 /// A container tree node.
 pub enum Node {
-    Split { dir: Direction, children: Vec<(Size, Node)> },
+    /// `show_from[i]` is child `i`'s `showFrom` from the config: the split
+    /// length (along `dir`) below which that child is hidden. Same length as
+    /// `children`.
+    Split { dir: Direction, children: Vec<(Size, Node)>, show_from: Vec<Option<u16>> },
     Pane(Box<dyn Widget>),
+}
+
+/// Which children of a split are shown in `area`: a child with a `showFrom`
+/// longer than the split is hidden. The one rule every geometry walk shares, so
+/// render, hit-testing, borders and `fits` cannot disagree about a hidden pane.
+fn shown_children(dir: Direction, n: usize, show_from: &[Option<u16>], area: Rect) -> Vec<bool> {
+    let extent = match dir {
+        Direction::Horizontal => area.width,
+        Direction::Vertical => area.height,
+    };
+    (0..n).map(|i| show_from.get(i).copied().flatten().is_none_or(|min| extent >= min)).collect()
+}
+
+/// A split's child areas, with hidden children given no space (their siblings
+/// share it, exactly as if the child were not in the layout).
+fn split_areas(dir: Direction, children: &[(Size, Node)], show_from: &[Option<u16>], area: Rect) -> (Vec<Rect>, Vec<bool>) {
+    let shown = shown_children(dir, children.len(), show_from, area);
+    let cons: Vec<Constraint> = children
+        .iter()
+        .zip(&shown)
+        .map(|((s, _), on)| if *on { s.to_constraint() } else { Constraint::Length(0) })
+        .collect();
+    let areas = Layout::new(dir, cons).split(area);
+    let rects = areas.iter().zip(&shown).map(|(a, on)| if *on { *a } else { Rect::default() }).collect();
+    (rects, shown)
 }
 
 fn collect_rects(node: &Node, area: Rect, out: &mut Vec<Rect>) {
     match node {
         Node::Pane(_) => out.push(area),
-        Node::Split { dir, children } => {
-            let cons: Vec<Constraint> = children.iter().map(|(s, _)| s.to_constraint()).collect();
-            for ((_, child), a) in children.iter().zip(Layout::new(*dir, cons).split(area).iter()) {
-                collect_rects(child, *a, out);
+        Node::Split { dir, children, show_from } => {
+            let (areas, _) = split_areas(*dir, children, show_from, area);
+            for ((_, child), a) in children.iter().zip(areas) {
+                collect_rects(child, a, out);
+            }
+        }
+    }
+}
+
+/// Per pane, in DFS (= focus) order: whether it is shown at all in `area`. A
+/// hidden pane is not "too small" — it is absent on purpose — so `fits` skips
+/// it and focus moves past it.
+fn collect_shown(node: &Node, area: Rect, on: bool, out: &mut Vec<bool>) {
+    match node {
+        Node::Pane(_) => out.push(on),
+        Node::Split { dir, children, show_from } => {
+            let (areas, shown) = split_areas(*dir, children, show_from, area);
+            for (((_, child), a), s) in children.iter().zip(areas).zip(shown) {
+                collect_shown(child, a, on && s, out);
             }
         }
     }
@@ -203,16 +246,25 @@ fn minimum_pane(id: &str) -> (u16, u16) {
     }
 }
 
-fn compact(app: &App, full: Rect) -> bool {
-    if app.maximized { return true; }
+/// Whether every pane of `root`, laid out in `body`, gets at least its
+/// `minimum_pane`. The one rule `compact` and the border drag share: a drag that
+/// broke it would collapse the screen into the compact view, which has no
+/// borders to drag back — and the broken sizes would already be saved.
+fn fits(root: &Node, body: Rect) -> bool {
     let mut ids = Vec::new();
-    widget_ids(&app.root, &mut ids);
+    widget_ids(root, &mut ids);
     let mut rects = Vec::new();
-    collect_rects(&app.root, body_area(full), &mut rects);
-    rects.iter().zip(ids).any(|(r, id)| {
+    collect_rects(root, body, &mut rects);
+    let mut shown = Vec::new();
+    collect_shown(root, body, true, &mut shown);
+    rects.iter().zip(ids).zip(shown).all(|((r, id), on)| {
         let (w, h) = minimum_pane(&id);
-        r.width < w || r.height < h
+        !on || (r.width >= w && r.height >= h)
     })
+}
+
+fn compact(app: &App, full: Rect) -> bool {
+    app.maximized || !fits(&app.root, body_area(full))
 }
 
 fn view_rects(app: &App, full: Rect) -> Vec<Rect> {
@@ -272,10 +324,14 @@ struct Boundary {
 }
 
 fn collect_boundaries(node: &Node, area: Rect, path: &mut Vec<usize>, out: &mut Vec<Boundary>) {
-    if let Node::Split { dir, children } = node {
-        let cons: Vec<Constraint> = children.iter().map(|(s, _)| s.to_constraint()).collect();
-        let areas = Layout::new(*dir, cons).split(area);
+    if let Node::Split { dir, children, show_from } = node {
+        let (areas, shown) = split_areas(*dir, children, show_from, area);
         for i in 0..children.len().saturating_sub(1) {
+            // A divider against a hidden child would drag a pane nobody can see
+            // (and `apply_drag` moves cells between `idx` and `idx + 1` only).
+            if !(shown[i] && shown[i + 1]) {
+                continue;
+            }
             let a = areas[i];
             let (coord, lo, hi, len_a, len_b) = match dir {
                 Direction::Horizontal => {
@@ -288,6 +344,9 @@ fn collect_boundaries(node: &Node, area: Rect, path: &mut Vec<usize>, out: &mut 
             out.push(Boundary { path: path.clone(), idx: i, dir: *dir, coord, cross_lo: lo, cross_hi: hi, len_a, len_b });
         }
         for (i, (_, child)) in children.iter().enumerate() {
+            if !shown[i] {
+                continue; // nothing inside a hidden child is on screen to grab
+            }
             path.push(i);
             collect_boundaries(child, areas[i], path, out);
             path.pop();
@@ -332,6 +391,9 @@ struct Drag {
     start: u16,
     base_a: u16,
     base_b: u16,
+    /// The body area the drag happens in, so `apply_drag` can check each
+    /// candidate against the same minimums `compact` uses.
+    body: Rect,
 }
 
 /// The application: a layout tree, focus, the shared World, and the config it
@@ -342,6 +404,15 @@ pub struct App {
     pub panes: usize,
     pub world: World,
     pub cfg: Config,
+    /// Where `persist` writes. `config_path()` in a real run; a test points it at
+    /// its own file so two tests never save over each other.
+    config_path: std::path::PathBuf,
+    /// What reads the chat list (see `Scanner`).
+    scanner: Scanner,
+    /// The layout and theme as they were on disk when last read or written —
+    /// what `save_merged` compares both sides against.
+    base_layout: serde_json::Value,
+    base_theme: serde_json::Value,
     drag: Option<Drag>,
     dirty: bool,
     maximized: bool,
@@ -365,6 +436,17 @@ pub struct App {
     conflict: Option<Conflict>,
     /// The `o` launch-options overlay, when open.
     opts: Option<options::Options>,
+    /// The terminal area of the last frame. Focus keys need it: a pane with a
+    /// `showFrom` the screen is too narrow for is absent, and Tab must not land
+    /// on something the user cannot see. Empty until the first frame.
+    last_full: Rect,
+    /// The palette was opened by a right click: it is that pane's context menu
+    /// and lists only what can be done there (`context_commands`).
+    pal_context: bool,
+    /// A mouse action asked to quit (`quit` picked from the palette or the help
+    /// by clicking). Keys return their quit through the key handler; the mouse
+    /// handler returns the action to run, so it says "quit" here instead.
+    quit: bool,
 }
 
 /// A resume that would attach to a session another claude is already running.
@@ -407,6 +489,10 @@ const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(400);
 
 /// Houston's own tab. Named here so the header, the key and the tab all agree.
 const SETTINGS_TAB: &str = "Settings";
+
+/// Dispatch key of the palette-only `reset layout` command. Not a key anyone can
+/// press, so it can never collide with a widget's.
+const RESET_LAYOUT: &str = "reset-layout";
 
 /// One tab's stored state (name + its container tree). The active tab's slot
 /// is stale while its live copy sits in `App.root`/`focused`/`panes`.
@@ -474,15 +560,21 @@ impl App {
         let name0 = tabs[active].name.clone();
         let live = std::mem::replace(&mut tabs[active], TabState::placeholder(name0));
         let mut world = World::new(store, palette);
+        world.theme_preset = world::theme_preset(&cfg.theme);
         // The account list is cheap (a local registry read) and the accounts
         // view + resume balancing both need it available up front.
         world.accounts = houston_core::accounts::load().unwrap_or_default();
+        let (base_layout, base_theme) = (layout_shape(&cfg), theme_shape(&cfg));
         App {
             root: live.root,
             focused: live.focused,
             panes: live.panes,
             world,
             cfg,
+            config_path: houston_core::config::config_path(),
+            scanner: houston_core::scan::scan_all,
+            base_layout,
+            base_theme,
             drag: None,
             dirty: false,
             maximized: false,
@@ -497,7 +589,45 @@ impl App {
             pending: None,
             conflict: None,
             opts: None,
+            last_full: Rect::default(),
+            pal_context: false,
+            quit: false,
         }
+    }
+
+    /// What a right click on the focused pane offers: its main action first
+    /// (open the chat, launch the account), the widget's own commands minus
+    /// plain navigation (a context menu that says "move up" is noise), then
+    /// maximize/restore. Every entry runs through `run_command`, exactly as if
+    /// it were picked from the palette.
+    pub(crate) fn context_commands(&self) -> Vec<command::Command> {
+        let id = self.focused_widget_id().unwrap_or_default();
+        let globals = command::global_commands();
+        let global = |key: &str| globals.iter().find(|c| c.keys.first().is_some_and(|k| k == key)).cloned();
+        let mut out = Vec::new();
+        match id.as_str() {
+            "missions" => {
+                out.extend(global("enter"));
+                out.extend(global("o"));
+            }
+            "basics:accounts" => {
+                out.push(command::Command::core(&["enter"], "↵", "launch this account", "Chat", false));
+            }
+            _ => {}
+        }
+        let mut per_pane = Vec::new();
+        collect_widget_cmds(&self.root, &mut per_pane);
+        if let Some(cmds) = per_pane.into_iter().nth(self.focused) {
+            out.extend(cmds.into_iter().filter(|c| c.category != "Navigate"));
+        }
+        out.push(command::Command::core(
+            &["f10"],
+            "F10",
+            if self.maximized { "restore the panel layout" } else { "maximize this panel" },
+            "Navigate",
+            false,
+        ));
+        out
     }
 
     /// Queue a resume of the selected mission — the account is auto-balanced at
@@ -582,6 +712,7 @@ impl App {
                     _ => houston_core::config::Theme::default(),
                 };
                 self.world.palette = world::Palette::from_theme(&self.cfg.theme);
+                self.world.theme_preset = world::theme_preset(&self.cfg.theme);
                 self.dirty = true;
                 self.persist();
                 self.world.status = format!("Houston colour: {name}");
@@ -702,13 +833,18 @@ impl App {
         let mut reg = command::global_commands();
         reg.push(command::Command::core(&["f10"], "F10",
             if self.maximized { "restore panel layout" } else { "maximize focused panel" }, "Navigate", true));
-        if self.tabs.len() > 1 {
+        // Counted in VIEWS: the Settings tab is always there, so counting tabs
+        // announced keys that do nothing on a one-view layout.
+        if self.view_tabs().len() > 1 {
             reg.push(command::Command::core(&["]"], "]", "next tab", "Navigate", false));
             reg.push(command::Command::core(&["["], "[", "previous tab", "Navigate", false));
         }
         if self.tabs.iter().any(|t| t.name.eq_ignore_ascii_case("accounts")) {
             reg.push(command::Command::core(&["A"], "A", "accounts view", "Navigate", false));
         }
+        // Palette-only: no key, because it throws a layout away. It is the way
+        // back from sizes that leave the screen stuck in the compact view.
+        reg.push(command::Command::core(&[RESET_LAYOUT], ":", "reset layout", "System", false));
         let mut per_pane = Vec::new();
         collect_widget_cmds(&self.root, &mut per_pane);
         if let Some(cmds) = per_pane.into_iter().nth(self.focused) {
@@ -717,25 +853,119 @@ impl App {
         reg
     }
 
+    /// The layout a tab starts from. Named tabs that Houston ships (the basics
+    /// preset's Missions/Focus/Accounts) get their own; anything else gets the
+    /// minimal three columns. "Missions" is in both presets, so it takes the
+    /// basics arrangement only when the tab already carries basics widgets —
+    /// otherwise a minimal install would grow quota and git panes on reset.
+    fn default_layout_for(name: &str, root: &Node) -> houston_core::config::LayoutNode {
+        let mut ids = Vec::new();
+        widget_ids(root, &mut ids);
+        let has_basics = ids.iter().any(|id| id.starts_with("basics:"));
+        let basics = Config::basics();
+        match basics.tabs.into_iter().find(|t| t.name.eq_ignore_ascii_case(name)) {
+            Some(t) if !t.name.eq_ignore_ascii_case("missions") || has_basics => t.layout,
+            _ => houston_core::config::default_layout(),
+        }
+    }
+
+    /// `reset layout` from the palette: put the active tab back to its default
+    /// layout and save it. This is the way out of a layout that is broken on
+    /// disk — sizes too small for the widgets put the screen in the compact view
+    /// for good, and there is no border to drag there.
+    ///
+    /// Pane settings go with the old tree; that is what "reset" means, and the
+    /// status line says so.
+    fn reset_layout(&mut self) {
+        if self.tabs[self.active].synthetic {
+            self.world.status = "the Settings tab has no layout to reset".into();
+            return;
+        }
+        let layout = Self::default_layout_for(&self.tabs[self.active].name, &self.root);
+        // Built-ins only: no default layout names a plugin widget.
+        self.root = build::build_tree(&layout, &[]);
+        self.panes = pane_count(&self.root);
+        let mut ids = Vec::new();
+        widget_ids(&self.root, &mut ids);
+        self.focused = ids.iter().position(|i| i == "missions").unwrap_or(0);
+        self.maximized = false;
+        self.drag = None;
+        self.last_click = None;
+        self.dirty = true;
+        self.persist();
+        if self.world.status.is_empty() {
+            self.world.status = format!("layout of {} reset to the default", self.tabs[self.active].name);
+        }
+    }
+
     fn toggle_maximized(&mut self) {
         self.maximized = !self.maximized;
         self.drag = None;
         self.last_click = None;
     }
 
-    fn focus_next(&mut self) {
-        if self.panes > 0 {
-            self.focused = (self.focused + 1) % self.panes;
+    /// Which panes can take focus on the last frame's screen. `None` means
+    /// "all of them": before the first frame, and in the compact view, where the
+    /// focused pane is shown whatever its `showFrom` says.
+    fn focusable(&self) -> Option<Vec<bool>> {
+        if self.last_full.is_empty() || compact(self, self.last_full) {
+            return None;
+        }
+        let mut shown = Vec::new();
+        collect_shown(&self.root, body_area(self.last_full), true, &mut shown);
+        Some(shown)
+    }
+
+    fn step_focus(&mut self, forward: bool) {
+        if self.panes == 0 {
+            return;
+        }
+        let shown = self.focusable();
+        let mut i = self.focused;
+        for _ in 0..self.panes {
+            i = if forward { (i + 1) % self.panes } else { (i + self.panes - 1) % self.panes };
+            if shown.as_ref().is_none_or(|s| s.get(i).copied().unwrap_or(true)) {
+                self.focused = i;
+                return;
+            }
         }
     }
+    fn focus_next(&mut self) {
+        self.step_focus(true);
+    }
     fn focus_prev(&mut self) {
-        if self.panes > 0 {
-            self.focused = (self.focused + self.panes - 1) % self.panes;
+        self.step_focus(false);
+    }
+
+    /// Record the screen a frame is about to be drawn on, and move focus off a
+    /// pane that the new size hides (the terminal shrank below its `showFrom`).
+    /// Missions is where focus goes back to: it is where every tab starts.
+    fn fit_to(&mut self, full: Rect) {
+        self.last_full = full;
+        let Some(shown) = self.focusable() else { return };
+        if shown.get(self.focused).copied().unwrap_or(true) {
+            return;
         }
+        let mut ids = Vec::new();
+        widget_ids(&self.root, &mut ids);
+        self.focused = ids
+            .iter()
+            .position(|id| id == "missions")
+            .filter(|i| shown[*i])
+            .or_else(|| shown.iter().position(|s| *s))
+            .unwrap_or(0);
     }
 
     /// Apply a drag to the tree: the boundary follows the cursor, moving cells
-    /// between the two neighbors (both become Fixed — a resize you own).
+    /// between the two neighbors.
+    ///
+    /// The side that was the split's ONLY `fr` pane stays `fr`; the other
+    /// becomes Fixed. Making both Fixed (as this used to) put the boundary in the
+    /// same place but froze the layout at today's width: with no elastic pane
+    /// left in the row, a wider terminal handed every extra column to the last
+    /// pane — on an ultrawide, a 72-column mission list beside a 290-column
+    /// preview. The lone-`fr` condition is what keeps the boundary exact: that
+    /// pane gets precisely the leftover, which is what the other side gave up.
     fn apply_drag(&mut self, cursor: u16) {
         let Some(d) = &self.drag else { return };
         let total = d.base_a + d.base_b;
@@ -748,15 +978,60 @@ impl App {
         if total < 2 * MIN_PANE {
             return; // too small to split meaningfully: leave the sizes alone
         }
-        let a = (d.base_a as i32 + delta).clamp(MIN_PANE as i32, total as i32 - MIN_PANE as i32);
-        let b = total as i32 - a;
-        let (path, idx) = (d.path.clone(), d.idx);
-        if let Some(children) = split_children_mut(&mut self.root, &path) {
-            if idx + 1 < children.len() {
-                children[idx].0 = Size::Fixed(a as u16);
-                children[idx + 1].0 = Size::Fixed(b as u16);
-                self.dirty = true;
+        let want = (d.base_a as i32 + delta).clamp(MIN_PANE as i32, total as i32 - MIN_PANE as i32);
+        let (path, idx, base_a, body) = (d.path.clone(), d.idx, d.base_a as i32, d.body);
+        let (original, fills) = match split_children_mut(&mut self.root, &path) {
+            Some(children) if idx + 1 < children.len() => (
+                (children[idx].0, children[idx + 1].0),
+                children.iter().filter(|(s, _)| matches!(s, Size::Fill(_))).count(),
+            ),
+            _ => return,
+        };
+        // Which side keeps its `fr` (see the doc comment); `None` = both Fixed.
+        let elastic = match original {
+            (_, Size::Fill(_)) if fills == 1 => Some(1),
+            (Size::Fill(_), _) if fills == 1 => Some(0),
+            _ => None,
+        };
+        let sizes = |a: i32| -> (Size, Size) {
+            let (fa, fb) = (Size::Fixed(a as u16), Size::Fixed((total as i32 - a) as u16));
+            match elastic {
+                Some(0) => (original.0, fb),
+                Some(_) => (fa, original.1),
+                None => (fa, fb),
             }
+        };
+        let set = |root: &mut Node, (a, b): (Size, Size)| {
+            if let Some(children) = split_children_mut(root, &path) {
+                children[idx].0 = a;
+                children[idx + 1].0 = b;
+            }
+        };
+        // MIN_PANE is only a floor. The real minimum is whatever keeps every pane
+        // at its `minimum_pane`: below it `compact()` collapses the view and there
+        // is no border left to drag back. So the boundary follows the cursor only
+        // as far as the layout still fits — walking back from the cursor towards
+        // where the drag started, the first size that fits wins. A layout is a
+        // handful of panes and a terminal a few hundred cells, so trying each
+        // candidate is cheap and, unlike a computed minimum, cannot disagree with
+        // `compact` about Fixed or Percent siblings.
+        let step = if want > base_a { -1 } else { 1 };
+        let mut a = want;
+        loop {
+            set(&mut self.root, sizes(a));
+            if fits(&self.root, body) {
+                break;
+            }
+            if a == base_a {
+                // Not even the starting point fits (the drag began on a layout
+                // that was already too tight): change nothing.
+                set(&mut self.root, original);
+                return;
+            }
+            a += step;
+        }
+        if sizes(a) != original {
+            self.dirty = true;
         }
     }
 
@@ -785,10 +1060,15 @@ impl App {
         };
         let configured: Vec<(usize, &TabState)> =
             self.tabs.iter().enumerate().filter(|(_, t)| !t.synthetic).collect();
-        if configured.len() == 1 {
+        if configured.len() == 1 && self.cfg.tabs.is_empty() {
             let (idx, t) = configured[0];
             self.cfg.layout = node_of(idx, t);
-            self.cfg.tabs.clear();
+        } else if configured.len() == 1 {
+            // ONE tab, but written as a `tabs` list — which is how a single view
+            // gets a name. Folding it into `layout` (as this used to) dropped the
+            // name: the next start called it "Missions" again.
+            let (idx, t) = configured[0];
+            self.cfg.tabs = vec![houston_core::config::TabConfig { name: t.name.clone(), layout: node_of(idx, t) }];
         } else {
             self.cfg.tabs = configured
                 .iter()
@@ -798,16 +1078,272 @@ impl App {
                 })
                 .collect();
         }
-        match self.cfg.save() {
-            Ok(()) => self.dirty = false,
+        self.save_merged();
+    }
+
+    /// Write `self.cfg` without clobbering what was edited on disk meanwhile.
+    ///
+    /// `config-v2.json` is also a hand-edited file — it is THE documented way to
+    /// add a probe pane or a segment — and a second Houston can be running. This
+    /// used to write the config as it was loaded at start, plus our changes, so a
+    /// border drag silently threw away anything written to the file since. Now
+    /// the file is re-read and only what THIS session changed is applied on top:
+    /// the layout (structure, sizes, pane settings) and the theme, each compared
+    /// against what was on disk when we last read or wrote it. Everything else —
+    /// segments, and keys this version does not model — comes from the disk.
+    ///
+    /// When the same part changed on BOTH sides, the disk wins and the status line
+    /// says so. Merging two layout trees would be guesswork, and a layout written
+    /// by hand is the one the user can see in their editor.
+    fn save_merged(&mut self) {
+        let path = self.config_path.clone();
+        // A config that could not be read at start is never overwritten — the
+        // in-memory default standing in for it is not worth saving over it.
+        if self.cfg.unreadable {
+            if let Err(e) = self.cfg.save_to(&path) {
+                self.world.status = format!("could not save layout: {e}");
+            }
+            return;
+        }
+        let disk = if path.exists() { Config::load_from(path.clone()) } else { self.cfg.clone() };
+        if disk.unreadable {
+            self.world.status = format!(
+                "could not save layout: {} was changed outside Houston and no longer parses",
+                path.display()
+            );
+            return;
+        }
+        let (ours_layout, ours_theme) = (layout_shape(&self.cfg), theme_shape(&self.cfg));
+        let (disk_layout, disk_theme) = (layout_shape(&disk), theme_shape(&disk));
+        let mut out = disk;
+        let mut kept_theirs = Vec::new();
+        // A part moves its baseline only when OUR version of it is written. A
+        // part we left alone keeps the old one, so if the file changed it there
+        // and we change it later, that later save still sees the hand edit
+        // instead of overwriting it.
+        let (mut new_base_layout, mut new_base_theme) = (None, None);
+        if ours_layout != self.base_layout {
+            if disk_layout == self.base_layout || disk_layout == ours_layout {
+                out.layout = self.cfg.layout.clone();
+                out.tabs = self.cfg.tabs.clone();
+                new_base_layout = Some(ours_layout);
+            } else {
+                kept_theirs.push("layout");
+            }
+        }
+        if ours_theme != self.base_theme {
+            if disk_theme == self.base_theme || disk_theme == ours_theme {
+                out.theme = self.cfg.theme.clone();
+                new_base_theme = Some(ours_theme);
+            } else {
+                kept_theirs.push("theme");
+            }
+        }
+        match out.save_to(&path) {
+            Ok(()) => {
+                self.dirty = false;
+                if let Some(b) = new_base_layout {
+                    self.base_layout = b;
+                }
+                if let Some(b) = new_base_theme {
+                    self.base_theme = b;
+                }
+                if !kept_theirs.is_empty() {
+                    self.world.status = format!(
+                        "config-v2.json was edited outside Houston: kept its {}; restart to load it",
+                        kept_theirs.join(" and ")
+                    );
+                }
+            }
             Err(e) => self.world.status = format!("could not save layout: {e}"),
         }
     }
 }
 
+/// The parts of a config the TUI writes, as comparable values: the layout
+/// (single `layout` + `tabs`) and the theme. `LayoutNode` has no `PartialEq`,
+/// and comparing the serialized form is exactly "would the file differ".
+fn layout_shape(c: &Config) -> serde_json::Value {
+    serde_json::json!({ "layout": c.layout, "tabs": c.tabs })
+}
+
+fn theme_shape(c: &Config) -> serde_json::Value {
+    serde_json::to_value(&c.theme).unwrap_or_default()
+}
+
 enum Bg {
     ScanDone(Vec<houston_core::model::Mission>),
+    /// The scan panicked; the text says how.
+    ScanFailed(String),
     LiveDone(Vec<houston_core::agents::Live>),
+}
+
+/// What reads the chat list. `scan::scan_all` in a real run; a test swaps in a
+/// fake so it never walks the developer's real projects.
+type Scanner = fn() -> Vec<houston_core::model::Mission>;
+
+/// The text of a panic payload (`panic!` with a literal or a formatted string).
+fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| p.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "panicked".into())
+}
+
+/// Read the chat list off the render thread.
+///
+/// The panic is caught HERE, not left to the hook: a scan that died used to
+/// drop its sender without a word, so the loop never heard back and the pane
+/// said "scanning…" forever. Now a failure is a message like any other.
+fn spawn_scan(tx: &mpsc::Sender<Bg>, scan: Scanner) {
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let msg = match std::panic::catch_unwind(scan) {
+            Ok(missions) => Bg::ScanDone(missions),
+            Err(p) => Bg::ScanFailed(panic_text(p.as_ref())),
+        };
+        let _ = tx.send(msg);
+    });
+}
+
+/// Apply one background result to the app.
+fn apply_bg(app: &mut App, msg: Bg) {
+    match msg {
+        Bg::ScanDone(missions) => {
+            // Keep the selection on the same CHAT, not the same row: a rescan
+            // usually adds the session that just ran at the top, and holding the
+            // index would quietly move the cursor onto a different chat — the
+            // one Enter would then resume.
+            let selected = app.world.selected().map(|m| m.id.clone());
+            app.world.missions = missions;
+            app.world.scanning = false;
+            app.world.scan_error = None;
+            app.world.rebuild();
+            if let Some(id) = selected {
+                if let Some(pos) = app.world.visible.iter().position(|&i| app.world.missions[i].id == id) {
+                    app.world.cursor = pos;
+                }
+            }
+        }
+        Bg::ScanFailed(why) => {
+            // Whatever was listed before stays: an old list beats an empty one.
+            app.world.scanning = false;
+            app.world.scan_error = Some(houston_core::segments::sanitize(&why, 120));
+            app.world.status = "could not read the chat list · R retries".into();
+        }
+        Bg::LiveDone(live) => {
+            app.world.live = live;
+            app.world.live_at = Some(std::time::Instant::now());
+            app.world.live_loading = false;
+        }
+    }
+}
+
+/// Start whatever the UI asked for since the last pass: a rescan, a live query.
+/// Key handlers cannot spawn work (they have no channel), so they raise a flag
+/// and this acts on it — at most one of each in flight.
+fn service_requests(app: &mut App, tx: &mpsc::Sender<Bg>) {
+    if app.world.scan_wanted {
+        app.world.scan_wanted = false;
+        if !app.world.scanning {
+            app.world.scanning = true;
+            spawn_scan(tx, app.scanner);
+        }
+    }
+    if app.world.live_wanted {
+        app.world.live_wanted = false;
+        if !app.world.live_loading {
+            app.world.live_loading = true;
+            spawn_live_query(tx);
+        }
+    }
+}
+
+/// `R`: ask for a rescan, and say whether one is already running.
+fn request_rescan(app: &mut App) {
+    app.world.scan_wanted = true;
+    app.world.status = if app.world.scanning { "already scanning…".into() } else { "rescanning chats…".into() };
+}
+
+/// A session just ran (resume or launch) and the terminal is back: the chat it
+/// created or extended is not in the list yet, so read the list again.
+fn after_session(app: &mut App) {
+    app.world.scan_wanted = true;
+}
+
+/// True while Houston owns the console (raw mode, alternate screen, mouse).
+static TUI_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The last panic of a background thread while the TUI was up, for the event
+/// loop to report.
+static WORKER_PANIC: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// What the panic hook does, by who panicked and whether the TUI is up.
+#[derive(Debug, PartialEq, Eq)]
+enum OnPanic {
+    /// The UI thread: the loop is gone, so give the console back FIRST and then
+    /// let the default hook say what happened, readable in the normal screen.
+    RestoreAndReport,
+    /// A worker while the TUI is up: the loop is still painting, so neither
+    /// tear the terminal down under it nor print into the alternate screen.
+    /// The message is kept for the loop to show.
+    Keep,
+    /// A worker while the console is not ours (a session is running, or the
+    /// TUI has exited): the default hook as usual.
+    Report,
+}
+
+fn on_panic(ui_thread: bool, tui_active: bool) -> OnPanic {
+    match (ui_thread, tui_active) {
+        (true, _) => OnPanic::RestoreAndReport,
+        (false, true) => OnPanic::Keep,
+        (false, false) => OnPanic::Report,
+    }
+}
+
+/// Install Houston's panic hook, ONCE per process.
+///
+/// It replaces what `ratatui::init()` did, which was wrong twice over: its hook
+/// restored the terminal on a panic in ANY thread — a scan, a quota probe, a
+/// plugin worker — while the loop carried on drawing into a console that was no
+/// longer in raw mode; and every `ratatui::init()` (one per resume) stacked
+/// another hook on top of the last.
+fn install_panic_hook() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let ui = std::thread::current().id();
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let ui_thread = std::thread::current().id() == ui;
+            match on_panic(ui_thread, TUI_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)) {
+                OnPanic::RestoreAndReport => {
+                    TUI_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+                    restore_terminal();
+                    previous(info);
+                }
+                OnPanic::Keep => {
+                    if let Ok(mut slot) = WORKER_PANIC.lock() {
+                        *slot = Some(info.to_string());
+                    }
+                }
+                OnPanic::Report => previous(info),
+            }
+        }));
+    });
+}
+
+/// Take the console: raw mode, alternate screen, mouse capture. What
+/// `ratatui::init()` does minus its panic hook (see `install_panic_hook`).
+fn init_terminal() -> std::io::Result<ratatui::DefaultTerminal> {
+    ratatui::crossterm::terminal::enable_raw_mode()?;
+    execute!(stdout(), ratatui::crossterm::terminal::EnterAlternateScreen, EnableMouseCapture)?;
+    TUI_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
+    ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(stdout()))
+}
+
+/// Give the console back.
+fn leave_terminal() {
+    TUI_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+    restore_terminal();
 }
 
 /// Ask claude which sessions are running, off the render thread.
@@ -852,11 +1388,19 @@ pub fn run() -> anyhow::Result<()> {
     restore_terminal();
     let cfg = Config::load();
     let store = houston_core::store::Store::load()?;
+    // Skipped program files would otherwise just vanish from the list.
+    let unreadable = match store.unreadable.len() {
+        0 => None,
+        n => Some(format!("{n} program file(s) unreadable — `houston doctor` lists them")),
+    };
     let plugins = houston_core::plugin::discover();
     // Heal the shared data links at startup (v1 did the same), before the scan
     // reads projects/ through them.
     let _ = houston_core::heal::heal(&houston_core::accounts::load().unwrap_or_default());
     let mut app = App::from_config_with_plugins(cfg, store, &plugins);
+    if let Some(msg) = unreadable {
+        app.world.status = msg;
+    }
 
     // The markers appear on the FIRST frame, from the last snapshot, while the
     // real query runs behind them. Painting nothing for 1.2 s and then adding dots
@@ -872,26 +1416,22 @@ pub fn run() -> anyhow::Result<()> {
     // one is the slower of the two.
     spawn_live_query(&tx);
     app.world.live_loading = true;
-    let scan_tx = tx.clone();
-    std::thread::spawn(move || {
-        let _ = scan_tx.send(Bg::ScanDone(houston_core::scan::scan_all()));
-    });
+    spawn_scan(&tx, app.scanner);
 
-    let mut terminal = ratatui::init();
-    let _ = execute!(stdout(), EnableMouseCapture);
     // A panic inside the draw loop would otherwise leave the terminal in raw mode
     // with mouse capture on, and the panic message itself unreadable — printed
-    // into an alternate screen that is never left. Restore FIRST, then let the
-    // default hook say what happened.
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        restore_terminal();
-        previous(info);
-    }));
+    // into an alternate screen that is never left. See `install_panic_hook` for
+    // why it is only the UI thread's panic that restores.
+    install_panic_hook();
+    let mut terminal = init_terminal()?;
     let res = event_loop(&mut terminal, &mut app, rx, tx);
-    let _ = execute!(stdout(), DisableMouseCapture);
-    ratatui::restore();
+    leave_terminal();
     app.persist();
+    // A background failure kept off the alternate screen is still worth a line
+    // once the console is ours again.
+    if let Some(p) = WORKER_PANIC.lock().ok().and_then(|mut s| s.take()) {
+        eprintln!("houston: a background task failed: {p}");
+    }
     res
 }
 
@@ -903,23 +1443,18 @@ fn event_loop(
 ) -> anyhow::Result<()> {
     loop {
         while let Ok(msg) = rx.try_recv() {
-            match msg {
-                Bg::ScanDone(missions) => {
-                    app.world.missions = missions;
-                    app.world.scanning = false;
-                    app.world.rebuild();
-                }
-                Bg::LiveDone(live) => {
-                    app.world.live = live;
-                    app.world.live_at = Some(std::time::Instant::now());
-                    app.world.live_loading = false;
-                }
-            }
+            apply_bg(app, msg);
+        }
+        // A worker that panicked while we hold the console: say so on the status
+        // line rather than leaving its pane silently stuck.
+        if let Some(p) = WORKER_PANIC.lock().ok().and_then(|mut s| s.take()) {
+            app.world.status = houston_core::segments::sanitize(&format!("a background task failed: {p}"), 200);
         }
 
+        let full = terminal.size().map(|s| Rect::new(0, 0, s.width, s.height))?;
+        app.fit_to(full);
         terminal.draw(|f| ui(f, app))?;
 
-        let full = terminal.size().map(|s| Rect::new(0, 0, s.width, s.height))?;
         let rects = view_rects(app, full);
         {
             let focused = app.focused;
@@ -940,26 +1475,18 @@ fn event_loop(
         }
         match event::read()? {
             Event::Key(k) if k.kind == KeyEventKind::Press => {
-                // The conflict prompt is modal on purpose: it exists because the
-                // next keystroke decides between two different commands.
-                let quit = if app.conflict.is_some() {
-                    conflict_key(app, k)
-                } else if app.opts.is_some() {
-                    options_key(app, k)
-                } else if app.pal {
-                    palette_key(app, k)
-                } else if app.help {
-                    help_key(app, k)
-                } else {
-                    normal_key(app, k)
-                };
-                if quit {
+                if handle_key(app, k) {
                     return Ok(());
                 }
             }
-            Event::Mouse(m) if !app.pal && !app.help && app.conflict.is_none() && app.opts.is_none() => {
+            // Overlays included: `handle_mouse` hands the mouse to whichever one
+            // is up, exactly as `handle_key` does with the keyboard.
+            Event::Mouse(m) => {
                 if let Some(action) = handle_mouse(app, m, full, &rects) {
                     app.pending = Some(action);
+                }
+                if std::mem::take(&mut app.quit) {
+                    return Ok(());
                 }
             }
             Event::Resize(_, _) => {
@@ -975,6 +1502,7 @@ fn event_loop(
             // construction — this is the one refresh that is always worth it.
             app.world.live_loading = true;
             spawn_live_query(&tx);
+            after_session(app);
         }
         // A pane asked for Houston's own config to change. Applied here because
         // `App` owns `cfg`, is the only writer of `config-v2.json`, and is the only
@@ -982,21 +1510,14 @@ fn event_loop(
         if let Some(req) = app.world.config_request.take() {
             app.apply_config_request(req);
         }
-        if app.world.live_wanted {
-            app.world.live_wanted = false;
-            if !app.world.live_loading {
-                app.world.live_loading = true;
-                spawn_live_query(&tx);
-            }
-        }
+        service_requests(app, &tx);
     }
 }
 
 /// Perform an out-of-loop action: tear the TUI down, run it, restore. Used for
 /// resume (hand the terminal to `claude`, then take it back).
-fn run_action(terminal: &mut ratatui::DefaultTerminal, _app: &mut App, action: Action) -> anyhow::Result<()> {
-    let _ = execute!(stdout(), DisableMouseCapture);
-    ratatui::restore();
+fn run_action(terminal: &mut ratatui::DefaultTerminal, app: &mut App, action: Action) -> anyhow::Result<()> {
+    leave_terminal();
     // Repair drifted data links before handing the terminal to claude (v1
     // healed on every launch/resume path), so the session sees the shared store.
     let _ = houston_core::heal::heal(&houston_core::accounts::load().unwrap_or_default());
@@ -1012,20 +1533,72 @@ fn run_action(terminal: &mut ratatui::DefaultTerminal, _app: &mut App, action: A
             houston_core::launch::launch_command(&id, config_dir.as_deref()).status()
         }
     };
-    if status.is_err() {
-        eprintln!("houston: could not launch claude — is it on PATH?");
-    }
-    // Reclaim the terminal for the TUI.
-    *terminal = ratatui::init();
-    let _ = execute!(stdout(), EnableMouseCapture);
+    // Reclaim the terminal for the TUI. `init_terminal`, not `ratatui::init()`:
+    // the latter stacked one more panic hook per resume.
+    *terminal = init_terminal()?;
     let _ = terminal.clear();
+    // On the status line, not stderr: printed before the alternate screen came
+    // back, the message was wiped the instant the TUI redrew over it.
+    if let Err(e) = status {
+        app.world.status = format!("could not launch claude — is it on PATH? ({e})");
+    }
     Ok(())
+}
+
+/// Control held as a MODIFIER — not as half of AltGr.
+///
+/// On Windows, AltGr arrives as Ctrl+Alt. Treating that as Ctrl meant every
+/// AltGr character was dropped wherever ctrl-combos are ignored: on a Spanish
+/// keyboard `\ @ # [ ] { } | ~ €` could not be typed into a Settings value or the
+/// palette — and Windows paths need the backslash. Ctrl+Alt+key is therefore a
+/// typed character, which is exactly what it produces on such a keyboard.
+fn ctrl_held(k: &KeyEvent) -> bool {
+    k.modifiers.contains(KeyModifiers::CONTROL) && !k.modifiers.contains(KeyModifiers::ALT)
+}
+
+/// One key press, routed by what is on screen. The single entry point the event
+/// loop uses.
+fn handle_key(app: &mut App, k: KeyEvent) -> bool {
+    // Ctrl-C quits from ANYWHERE. It is the terminal's own escape hatch, and the
+    // overlays used to swallow it: the palette and the conflict prompt ignored
+    // it, the options editor typed a 'c'.
+    if k.code == KeyCode::Char('c') && ctrl_held(&k) {
+        return true;
+    }
+    // The conflict prompt is modal on purpose: it exists because the next
+    // keystroke decides between two different commands.
+    if app.conflict.is_some() {
+        conflict_key(app, k)
+    } else if app.opts.is_some() {
+        options_key(app, k)
+    } else if app.pal {
+        palette_key(app, k)
+    } else if app.help {
+        help_key(app, k)
+    } else {
+        normal_key(app, k)
+    }
+}
+
+/// `Enter` outside any overlay, in order of who has the strongest claim: a pane
+/// that says Enter means something there, then the Accounts view's launch, and
+/// only then the default — which stays a one-keystroke resume. Shared by the key
+/// and by the palette's `enter` entry, which used to go straight to the resume
+/// and so resumed a chat from the Settings tab.
+fn press_enter(app: &mut App) {
+    if !app.offer_enter() {
+        if app.focused_widget_id().as_deref() == Some("basics:accounts") {
+            app.begin_launch();
+        } else {
+            app.begin_resume();
+        }
+    }
 }
 
 /// Key handling in the normal state: globals (`?`, `:`, focus, quit) first,
 /// then route the rest to the focused widget.
 fn normal_key(app: &mut App, k: KeyEvent) -> bool {
-    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    let ctrl = ctrl_held(&k);
     // The status line is transient: the next keystroke clears it, and whatever
     // this key does may set a fresh one.
     app.world.status.clear();
@@ -1081,16 +1654,8 @@ fn normal_key(app: &mut App, k: KeyEvent) -> bool {
         // Enter, in order of who has the strongest claim: a pane taking typed
         // input (handled above, before any global), then a pane that says Enter
         // means something there, and only then the default — which stays a
-        // one-keystroke resume.
-        KeyCode::Enter => {
-            if !app.offer_enter() {
-                if app.focused_widget_id().as_deref() == Some("basics:accounts") {
-                    app.begin_launch();
-                } else {
-                    app.begin_resume();
-                }
-            }
-        }
+        // one-keystroke resume. See `press_enter`.
+        KeyCode::Enter => press_enter(app),
         // '0' opens Houston's own Settings tab. The digit shortcuts below skip 0
         // on purpose, so it was free for exactly this.
         KeyCode::Char('0') => {
@@ -1110,6 +1675,9 @@ fn normal_key(app: &mut App, k: KeyEvent) -> bool {
             app.world.status =
                 if app.world.live_loading { "already checking…".into() } else { "checking live sessions…".into() };
         }
+        // 'R' reads the chat list again. It also happens by itself after every
+        // session; this is for chats started outside Houston.
+        KeyCode::Char('R') => request_rescan(app),
         // 'A' jumps straight to the Accounts view (v1's shortcut).
         KeyCode::Char('A') => {
             if let Some(i) = app.tabs.iter().position(|t| t.name.eq_ignore_ascii_case("accounts")) {
@@ -1160,7 +1728,8 @@ fn options_key(app: &mut App, k: KeyEvent) -> bool {
                         b.pop();
                     }
                 }
-                KeyCode::Char(c) => {
+                // A real ctrl-combo is not text; AltGr (Ctrl+Alt) is — see `ctrl_held`.
+                KeyCode::Char(c) if !ctrl_held(&k) => {
                     if let Some(b) = o.editing.as_mut() {
                         b.push(c);
                     }
@@ -1224,8 +1793,15 @@ fn conflict_key(app: &mut App, k: KeyEvent) -> bool {
 fn open_palette(app: &mut App) {
     app.help = false;
     app.pal = true;
+    app.pal_context = false;
     app.pal_input.clear();
     app.pal_sel = 0;
+}
+
+/// The palette as the focused pane's context menu (a right click).
+fn open_context_menu(app: &mut App) {
+    open_palette(app);
+    app.pal_context = true;
 }
 
 /// The `?` overlay behaves which-key style: it stays open while you scroll it,
@@ -1253,15 +1829,19 @@ fn help_key(app: &mut App, k: KeyEvent) -> bool {
 
 /// Palette input: type to filter, up/down (or ctrl-n/p) to move, enter runs.
 fn palette_key(app: &mut App, k: KeyEvent) -> bool {
-    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    let ctrl = ctrl_held(&k);
     let len = shell::palette_matches(app).len();
     let clamp = |s: usize| if len == 0 { 0 } else { s.min(len - 1) };
     match k.code {
-        KeyCode::Esc => app.pal = false,
+        KeyCode::Esc => {
+            app.pal = false;
+            app.pal_context = false;
+        }
         KeyCode::Enter => {
             let matches = shell::palette_matches(app);
             let picked = matches.get(clamp(app.pal_sel)).cloned();
             app.pal = false;
+            app.pal_context = false;
             if let Some(cmd) = picked {
                 return run_command(app, &cmd);
             }
@@ -1294,7 +1874,7 @@ fn run_command(app: &mut App, cmd: &command::Command) -> bool {
             app.help_scroll = 0;
         }
         ":" | "ctrl+p" => open_palette(app),
-        "enter" => app.begin_resume(),
+        "enter" => press_enter(app),
         "f10" => app.toggle_maximized(),
         "tab" => app.focus_next(),
         "shift+tab" => app.focus_prev(),
@@ -1312,6 +1892,8 @@ fn run_command(app: &mut App, cmd: &command::Command) -> bool {
         // broken.
         "o" => app.begin_options(),
         "L" => app.world.live_wanted = true,
+        "R" => request_rescan(app),
+        RESET_LAYOUT => app.reset_layout(),
         s => {
             let mut chars = s.chars();
             if let (Some(c), None) = (chars.next(), chars.next()) {
@@ -1329,18 +1911,182 @@ fn header_tab_at(app: &App, x: u16, width: u16) -> Option<usize> {
     header_layout(app, width).1.into_iter().find(|c| x >= c.col && x < c.col + c.width).map(|c| c.tab)
 }
 
+/// A key, as a mouse gesture's stand-in. Overlays take the mouse by turning
+/// each click or wheel step into the key that does the same thing and handing
+/// it to that overlay's key handler: the mouse can never do something the
+/// keyboard cannot, and no overlay grows a second set of rules.
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn mouse_at(m: &ratatui::crossterm::event::MouseEvent) -> ratatui::layout::Position {
+    ratatui::layout::Position::new(m.column, m.row)
+}
+
+/// The palette (and the right-click menu, which is the palette): click an
+/// entry to run it, wheel to move the selection, click outside to close.
+fn palette_mouse(app: &mut App, m: &ratatui::crossterm::event::MouseEvent, body: Rect) {
+    match m.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            let matches = shell::palette_matches(app).len();
+            let g = shell::palette_geo(app, body, matches);
+            if !g.outer.contains(mouse_at(m)) {
+                palette_key(app, key(KeyCode::Esc));
+                return;
+            }
+            let first = g.inner.y + shell::PALETTE_FIRST_ROW;
+            if g.inner.contains(mouse_at(m)) && m.row >= first && ((m.row - first) as usize) < g.shown {
+                app.pal_sel = g.start + (m.row - first) as usize;
+                if palette_key(app, key(KeyCode::Enter)) {
+                    app.quit = true;
+                }
+            }
+        }
+        MouseEventKind::ScrollUp => {
+            palette_key(app, key(KeyCode::Up));
+        }
+        MouseEventKind::ScrollDown => {
+            palette_key(app, key(KeyCode::Down));
+        }
+        _ => {}
+    }
+}
+
+/// The `?` overlay: click a line to run its command, wheel to scroll, click
+/// outside to close.
+fn help_mouse(app: &mut App, m: &ratatui::crossterm::event::MouseEvent, body: Rect) {
+    match m.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            let (outer, inner) = shell::help_geo(app, body);
+            if !outer.contains(mouse_at(m)) {
+                app.help = false;
+                return;
+            }
+            if inner.contains(mouse_at(m)) {
+                let line = app.help_scroll as usize + (m.row - inner.y) as usize;
+                if let Some(cmd) = shell::help_command_at(app, line) {
+                    app.help = false;
+                    if run_command(app, &cmd) {
+                        app.quit = true;
+                    }
+                }
+            }
+        }
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+            let code = if m.kind == MouseEventKind::ScrollUp { KeyCode::Up } else { KeyCode::Down };
+            for _ in 0..3 {
+                help_key(app, key(code));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The "already open" prompt: each choice is clickable, and a click outside is
+/// Esc — the one choice that does nothing.
+fn conflict_mouse(app: &mut App, m: &ratatui::crossterm::event::MouseEvent, body: Rect) {
+    if m.kind != MouseEventKind::Down(MouseButton::Left) {
+        return;
+    }
+    let (outer, targets) = shell::conflict_geo(app, body);
+    if let Some((_, code)) = targets.iter().find(|(r, _)| r.contains(mouse_at(m))) {
+        conflict_key(app, key(*code));
+    } else if !outer.contains(mouse_at(m)) {
+        conflict_key(app, key(KeyCode::Esc));
+    }
+}
+
+/// The launch options: the first click on a field selects it, a click on the
+/// selected one changes it (Enter), the wheel moves, a click outside closes —
+/// everything is saved as it changes. While a value is being typed the mouse
+/// leaves it alone: a stray click must not throw a half-typed value away.
+fn options_mouse(app: &mut App, m: &ratatui::crossterm::event::MouseEvent, body: Rect) {
+    let Some(o) = app.opts.as_ref() else { return };
+    if o.editing.is_some() {
+        return;
+    }
+    match m.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            let (outer, ..) = options::geo(body, o);
+            if !outer.contains(mouse_at(m)) {
+                options_key(app, key(KeyCode::Esc));
+                return;
+            }
+            if let Some(i) = options::field_at(body, o, m.row) {
+                if i == o.row {
+                    options_key(app, key(KeyCode::Enter));
+                } else if let Some(o) = app.opts.as_mut() {
+                    o.row = i;
+                }
+            }
+        }
+        MouseEventKind::ScrollUp => {
+            options_key(app, key(KeyCode::Up));
+        }
+        MouseEventKind::ScrollDown => {
+            options_key(app, key(KeyCode::Down));
+        }
+        _ => {}
+    }
+}
+
 fn handle_mouse(
     app: &mut App,
     m: ratatui::crossterm::event::MouseEvent,
     full: Rect,
     rects: &[Rect],
 ) -> Option<Action> {
+    // An overlay owns the mouse while it is up, in the same order it owns the
+    // keyboard (`handle_key`): nothing underneath reacts to a click through it.
+    let body = body_area(full);
+    if app.conflict.is_some() {
+        conflict_mouse(app, &m, body);
+        return None;
+    }
+    if app.opts.is_some() {
+        options_mouse(app, &m, body);
+        return None;
+    }
+    if app.pal {
+        palette_mouse(app, &m, body);
+        return None;
+    }
+    if app.help {
+        help_mouse(app, &m, body);
+        return None;
+    }
     match m.kind {
+        // Right click on a pane: select what is under the pointer, then open
+        // that pane's actions — the context menu.
+        MouseEventKind::Down(MouseButton::Right) => {
+            if let Some(i) = pane_at(rects, m.column, m.row) {
+                app.focused = i;
+                let r = inner(rects[i]);
+                if r.contains(mouse_at(&m)) {
+                    let mut ws = Vec::new();
+                    widgets_mut(&mut app.root, &mut ws);
+                    ws[i].on_click(m.row - r.y, m.column - r.x, &mut app.world);
+                }
+                open_context_menu(app);
+            }
+        }
         MouseEventKind::Down(MouseButton::Left) => {
             // Click on the header row → switch tab.
             if m.row == full.y {
                 if let Some(i) = header_tab_at(app, m.column, full.width) {
                     app.switch_tab(i);
+                }
+                return None;
+            }
+            // The footer: a hint runs its command; a status message is
+            // dismissed by clicking it.
+            if full.height > 1 && m.row == full.bottom() - 1 {
+                if !app.world.status.is_empty() {
+                    app.world.status.clear();
+                } else if let Some(cmd) = footer_command_at(app, full, m.column) {
+                    if run_command(app, &cmd) {
+                        app.quit = true;
+                    }
                 }
                 return None;
             }
@@ -1360,6 +2106,7 @@ fn handle_mouse(
                     start,
                     base_a: b.len_a,
                     base_b: b.len_b,
+                    body: body_area(full),
                 });
                 return None;
             }
@@ -1384,8 +2131,8 @@ fn handle_mouse(
                         // that is the ONLY place that consults `live_of` and
                         // raises the "already open" prompt, and this path used to
                         // assemble an `Action::Resume` by hand — a second claude
-                        // on one JSONL. The event loop's `conflict.is_none()`
-                        // guard does not help, because it only blocks the mouse
+                        // on one JSONL. The overlay routing at the top of this
+                        // function does not help, because it only takes the mouse
                         // once a prompt is already up; the first double click is
                         // exactly the one that gets through.
                         //
@@ -1400,6 +2147,18 @@ fn handle_mouse(
                             app.last_click = None;
                             return Some(Action::Launch { id, config_dir });
                         }
+                    }
+                } else if m.row == rects[i].y {
+                    // Double click on a pane's title bar: maximize it, or put
+                    // the layout back — F10 for the mouse, the way a window's
+                    // title bar works.
+                    let now = std::time::Instant::now();
+                    let dbl = app
+                        .last_click
+                        .is_some_and(|(t, pane, row)| pane == i && row == m.row && now.duration_since(t) <= DOUBLE_CLICK);
+                    app.last_click = if dbl { None } else { Some((now, i, m.row)) };
+                    if dbl {
+                        app.toggle_maximized();
                     }
                 }
             }
@@ -1479,18 +2238,60 @@ fn ui(frame: &mut Frame, app: &App) {
     // A footer that never collapses: only hint-flagged commands, derived from
     // the registry. `?` and `:` carry the full discoverability. A transient
     // status (an export path, an error) takes the line while it's set.
-    let (text, style) = if let Some(o) = &app.opts {
-        (if o.editing.is_some() { "Enter:save Esc:discard" } else { "j/k:field Enter:change e:edit Esc:close" }.into(), Style::new().fg(p.grey))
-    } else if app.world.status.is_empty() {
-        (if compact(app, area) {
-            format!("{}/{} Tab:panel F10:{} ?:help", app.focused + 1, app.panes, if app.maximized { "restore" } else { "max" })
-        } else { command::footer_hint(&app.registry()) }, Style::new().fg(p.grey))
-    } else {
-        (app.world.status.clone(), Style::new().fg(p.accent))
-    };
+    let style = if app.opts.is_none() && !app.world.status.is_empty() { p.accent } else { p.grey };
+    let text: String = footer_items(app, area).into_iter().map(|(t, _)| t).collect();
     if area.height > 1 {
-        frame.render_widget(Paragraph::new(Line::raw(houston_core::text::clip(&text, footer.width as usize))).style(style), footer);
+        frame.render_widget(
+            Paragraph::new(Line::raw(houston_core::text::clip(&text, footer.width as usize))).style(Style::new().fg(style)),
+            footer,
+        );
     }
+}
+
+/// The footer line as pieces, each with the command a click on it runs
+/// (`None` for separators and plain text). The renderer joins the texts; the
+/// mouse walks the same pieces to find what is under the pointer.
+fn footer_items(app: &App, area: Rect) -> Vec<(String, Option<command::Command>)> {
+    let cmd = |keys: &[&str], label: &str, title: &str| Some(command::Command::core(keys, label, title, "", false));
+    if let Some(o) = &app.opts {
+        // The overlay takes the mouse itself (click a field); its hint is text.
+        let t = if o.editing.is_some() { "Enter:save Esc:discard" } else { "j/k:field Enter:change e:edit Esc:close" };
+        return vec![(t.into(), None)];
+    }
+    if !app.world.status.is_empty() {
+        return vec![(app.world.status.clone(), None)];
+    }
+    let mut out = Vec::new();
+    if compact(app, area) {
+        out.push((format!("{}/{} ", app.focused + 1, app.panes), None));
+        out.push(("Tab:panel".into(), cmd(&["tab"], "tab", "next pane")));
+        out.push((" ".into(), None));
+        let f10 = if app.maximized { "F10:restore" } else { "F10:max" };
+        out.push((f10.into(), cmd(&["f10"], "F10", "maximize")));
+        out.push((" ".into(), None));
+        out.push(("?:help".into(), cmd(&["?"], "?", "help")));
+        return out;
+    }
+    for (i, c) in app.registry().into_iter().filter(|c| c.hint).enumerate() {
+        if i > 0 {
+            out.push((" · ".into(), None));
+        }
+        out.push((format!("{} {}", c.label, c.title), Some(c)));
+    }
+    out
+}
+
+/// The footer piece under column `x`, if it runs something.
+fn footer_command_at(app: &App, area: Rect, x: u16) -> Option<command::Command> {
+    let mut col = area.x;
+    for (text, cmd) in footer_items(app, area) {
+        let w = houston_core::text::width(&text) as u16;
+        if x >= col && x < col.saturating_add(w) {
+            return cmd;
+        }
+        col = col.saturating_add(w);
+    }
+    None
 }
 
 /// The header: a single title for one tab, or a tab bar (active tab bold, the
@@ -1672,6 +2473,7 @@ fn html_escape(s: &str) -> String {
 pub fn render_snapshot(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
     let backend = ratatui::backend::TestBackend::new(width, height);
     let mut term = ratatui::Terminal::new(backend).expect("test terminal");
+    app.fit_to(Rect::new(0, 0, width, height));
     term.draw(|f| ui(f, app)).expect("draw");
     term.backend().buffer().clone()
 }
@@ -1749,6 +2551,7 @@ fn live_session(mission_id: &str) -> houston_core::agents::Live {
         session_id: mission_id.to_string(),
         name: "demo-session".into(),
         status: "busy".into(),
+        ..Default::default()
     }
 }
 
@@ -1761,9 +2564,19 @@ fn demo_app(cfg: Config) -> App {
     // test module.
     #[cfg(test)]
     tests::isolate_store();
-    let dir = std::env::temp_dir().join("houston-shot-store");
-    let store = houston_core::store::Store::load_from(dir).unwrap();
+    // A store of its OWN, fresh every time. It used to be one fixed
+    // `houston-shot-store` shared by every demo app: the pin toggled below
+    // flipped on each run (so which chat was selected alternated between runs),
+    // and tests running in parallel raced on the same files. Not `tempfile`,
+    // which is a dev-dependency and this also backs `examples/shot.rs`.
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("houston-shot-store-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = houston_core::store::Store::load_from(dir.clone()).unwrap();
     let mut app = App::from_config_with_plugins(cfg, store, &[]);
+    // And its config writes stay in that directory too.
+    app.config_path = dir.join("config-v2.json");
     let samples = [
         ("demo: deploy database", true),
         ("houston v2: native help + palette shell", false),
@@ -1880,19 +2693,108 @@ mod tests {
     }
 
     fn test_app() -> App {
-        isolate_store();
-        let tmp = tempfile::tempdir().unwrap();
-        let store = Store::load_from(tmp.path().to_path_buf()).unwrap();
-        std::mem::forget(tmp);
-        App::from_config_with_plugins(Config::default(), store, &[])
+        app_with(Config::default())
     }
 
+    /// An app on its own store AND its own config file, both in a fresh temp
+    /// dir, so no two tests save over each other.
     fn app_with(cfg: Config) -> App {
         isolate_store();
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::load_from(tmp.path().to_path_buf()).unwrap();
+        let mut app = App::from_config_with_plugins(cfg, store, &[]);
+        app.config_path = tmp.path().join("config-v2.json");
         std::mem::forget(tmp);
-        App::from_config_with_plugins(cfg, store, &[])
+        app
+    }
+
+    /// Drag the first border of the live tab `cells` to the right.
+    fn drag_first_border(app: &mut App, cells: u16) {
+        let full = Rect::new(0, 0, 160, 45);
+        let mut b = Vec::new();
+        collect_boundaries(&app.root, body_area(full), &mut Vec::new(), &mut b);
+        let b = &b[0];
+        app.drag = Some(Drag {
+            path: b.path.clone(),
+            idx: b.idx,
+            dir: b.dir,
+            start: b.coord,
+            base_a: b.len_a,
+            base_b: b.len_b,
+            body: body_area(full),
+        });
+        app.apply_drag(b.coord + cells);
+        app.drag = None;
+        assert!(app.dirty, "the drag changed nothing");
+        app.persist();
+    }
+
+    /// A one-view config written as `"tabs": [{"name": "Work", …}]` is how a
+    /// single view gets a name. Saving folded it into `layout` and the name was
+    /// gone: the next start called it "Missions".
+    #[test]
+    fn a_single_named_tab_keeps_its_name_across_a_save() {
+        let cfg = Config {
+            tabs: vec![houston_core::config::TabConfig { name: "Work".into(), layout: houston_core::config::default_layout() }],
+            ..Default::default()
+        };
+        let mut app = app_with(cfg);
+        drag_first_border(&mut app, 3);
+        let back = Config::load_from(app.config_path.clone());
+        let names: Vec<String> = back.resolved_tabs().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, vec!["Work"]);
+        // And the unnamed form stays unnamed: no tabs array appears.
+        let mut plain = test_app();
+        drag_first_border(&mut plain, 3);
+        let raw = std::fs::read_to_string(&plain.config_path).unwrap();
+        assert!(!raw.contains("\"tabs\""), "{raw}");
+    }
+
+    /// `config-v2.json` is hand-edited — it is how probes and segments are
+    /// added — and saving wrote back the config as it was loaded at start, so the
+    /// first border drag erased every edit made since. Now only what the session
+    /// changed is applied over a fresh read, and a part changed on both sides is
+    /// left as the file has it.
+    #[test]
+    fn saving_keeps_edits_made_to_the_file_by_hand() {
+        use houston_core::config::{LayoutNode, SegmentConfig};
+        let mut app = test_app();
+        app.cfg.save_to(&app.config_path).unwrap();
+
+        // By hand, while Houston runs: a segment (a part the TUI never writes).
+        let mut edited = Config::load_from(app.config_path.clone());
+        edited.segments.push(SegmentConfig { name: "connect".into(), ttl_secs: Some(60), max_chars: None });
+        edited.save_to(&app.config_path).unwrap();
+
+        // Houston changes the layout: the drag is saved AND the segment survives.
+        drag_first_border(&mut app, 4);
+        let back = Config::load_from(app.config_path.clone());
+        assert_eq!(back.segments.len(), 1, "the hand-added segment was erased by a save");
+        assert_eq!(layout_shape(&back), layout_shape(&app.cfg), "the drag itself was not saved");
+
+        // By hand again, the LAYOUT this time: a probe pane replaces preview.
+        let mut edited = Config::load_from(app.config_path.clone());
+        if let LayoutNode::Split { children, .. } = &mut edited.layout {
+            children[2].node = LayoutNode::Pane {
+                widget: "probe".into(),
+                settings: Some(serde_json::json!({ "title": "homelab", "read": "x.txt" })),
+            };
+        }
+        edited.save_to(&app.config_path).unwrap();
+
+        // A theme change from Settings is saved; the hand-edited layout is kept.
+        app.apply_config_request(world::ConfigRequest::ThemePreset("blue"));
+        let back = Config::load_from(app.config_path.clone());
+        assert_eq!(world::theme_preset(&back.theme), "blue");
+        assert!(serde_json::to_string(&back.layout).unwrap().contains("probe"), "the theme save overwrote the layout");
+
+        // And a later drag, which WOULD conflict, leaves the file's layout alone
+        // and says so instead of silently losing either side.
+        drag_first_border(&mut app, 2);
+        let back = Config::load_from(app.config_path.clone());
+        assert!(serde_json::to_string(&back.layout).unwrap().contains("probe"), "the drag overwrote a hand-edited layout");
+        assert!(app.world.status.contains("edited outside Houston"), "{}", app.world.status);
+        assert_eq!(back.segments.len(), 1);
     }
 
     /// Everything the live snapshot changes about the mission list, in one pass:
@@ -2116,6 +3018,7 @@ mod tests {
             layout: LayoutNode::Split {
                 dir: Dir::Row,
                 children: vec![LayoutChild {
+                    show_from: None,
                     size: SizeSpec::Fill(1),
                     node: LayoutNode::Pane { widget: "quota-cockpit".into(), settings: None },
                 }],
@@ -2156,8 +3059,9 @@ mod tests {
         let layout = LayoutNode::Split {
             dir: Dir::Row,
             children: vec![
-                LayoutChild { size: SizeSpec::Fixed(20), node: LayoutNode::Pane { widget: "missions".into(), settings: None } },
+                LayoutChild { show_from: None, size: SizeSpec::Fixed(20), node: LayoutNode::Pane { widget: "missions".into(), settings: None } },
                 LayoutChild {
+                    show_from: None,
                     size: SizeSpec::Fill(1),
                     node: LayoutNode::Pane { widget: "probe".into(), settings: Some(cfg.clone()) },
                 },
@@ -2199,22 +3103,44 @@ mod tests {
             start: b.coord,
             base_a: b.len_a,
             base_b: b.len_b,
+            body: body_area(Rect::new(0, 0, 100, 30)),
         });
         let sum_before = b.len_a + b.len_b;
         app.apply_drag(26); // +6
-        // Neighbors are now Fixed, summing to the same total (cells conserved).
+        // Filters (Fixed) takes the new size; Missions, the row's only `fr`,
+        // stays elastic — and on screen the pair still sums to what it did.
         if let Node::Split { children, .. } = &app.root {
-            let (a, bb) = (children[0].0, children[1].0);
-            assert_eq!(a, Size::Fixed(26));
-            match bb {
-                Size::Fixed(n) => assert_eq!(26 + n, sum_before),
-                _ => panic!("neighbor should be fixed after drag"),
-            }
+            assert_eq!(children[0].0, Size::Fixed(26));
+            assert!(matches!(children[1].0, Size::Fill(_)), "the lone fr pane was frozen: {:?}", children[1].0);
         }
-        // to_layout round-trips the new fixed sizes.
+        let rects = view_rects(&app, Rect::new(0, 0, 100, 30));
+        assert_eq!(rects[0].width, 26, "the boundary is not where it was dropped");
+        assert_eq!(rects[0].width + rects[1].width, sum_before, "cells were not conserved");
+        // to_layout round-trips the new fixed size.
         let layout = build::to_layout(&app.root);
         let json = serde_json::to_string(&layout).unwrap();
         assert!(json.contains("\"size\":\"26\""));
+    }
+
+    /// The reason the `fr` pane stays `fr`: a layout dragged on one screen must
+    /// still use the width of a wider one. With both neighbours frozen, every
+    /// extra column went to the LAST pane — on an ultrawide, a mission list stuck
+    /// at its dragged width beside a preview hundreds of columns wide.
+    #[test]
+    fn a_dragged_layout_still_grows_its_elastic_pane_on_a_wider_screen() {
+        let mut app = test_app();
+        let narrow = Rect::new(0, 0, 100, 30);
+        let mut bounds = Vec::new();
+        collect_boundaries(&app.root, body_area(narrow), &mut Vec::new(), &mut bounds);
+        let b = &bounds[0];
+        app.drag = Some(Drag {
+            path: b.path.clone(), idx: b.idx, dir: b.dir, start: b.coord,
+            base_a: b.len_a, base_b: b.len_b, body: body_area(narrow),
+        });
+        app.apply_drag(26);
+        let before = view_rects(&app, narrow)[1].width;
+        let after = view_rects(&app, Rect::new(0, 0, 400, 30))[1].width;
+        assert!(after > before * 2, "missions did not grow with the screen: {before} → {after}");
     }
 
     /// `Ord::clamp` panics unless `min <= max`, and the guard for "too small to
@@ -2231,12 +3157,16 @@ mod tests {
         let before = shape(&app);
         // base_a + base_b = 3, well under 2 * MIN_PANE. The old code computed
         // clamp(4, -1) here.
-        app.drag = Some(Drag { path: Vec::new(), idx: 0, dir: Direction::Horizontal, start: 2, base_a: 2, base_b: 1 });
+        let body = body_area(Rect::new(0, 0, 100, 30));
+        app.drag = Some(Drag { path: Vec::new(), idx: 0, dir: Direction::Horizontal, start: 2, base_a: 2, base_b: 1, body });
         app.apply_drag(7);
         assert_eq!(shape(&app), before, "a drag that cannot move anything must not resize");
         assert!(!app.dirty, "and must not dirty the config either");
 
-        // Exactly at the threshold the clamp is legal again and the drag applies.
+        // Exactly at the threshold the clamp is legal again and must not panic.
+        // No widget fits in MIN_PANE cells, so the minimum rule (see
+        // `a_drag_below_a_panes_minimum_stays_recoverable`) leaves the sizes
+        // alone rather than writing two panes nothing can be drawn in.
         app.drag = Some(Drag {
             path: Vec::new(),
             idx: 0,
@@ -2244,14 +3174,113 @@ mod tests {
             start: MIN_PANE,
             base_a: MIN_PANE,
             base_b: MIN_PANE,
+            body,
         });
         app.apply_drag(MIN_PANE + 10); // clamped to the far end
-        if let Node::Split { children, .. } = &app.root {
-            assert_eq!(children[0].0, Size::Fixed(MIN_PANE), "clamped to leave the neighbor its minimum");
-            assert_eq!(children[1].0, Size::Fixed(MIN_PANE));
-        } else {
-            panic!("test_app root should be a split");
-        }
+        assert_eq!(shape(&app), before);
+        assert!(!app.dirty);
+    }
+
+    /// B10: the drag used to stop at MIN_PANE = 4, but `compact()` collapses the
+    /// screen as soon as a pane drops under its OWN minimum (18 for Filters). In
+    /// the compact view there are no borders, and the layout was already saved —
+    /// so three cells of drag put Houston in compact mode for good, fixable only
+    /// by editing JSON.
+    #[test]
+    fn a_drag_below_a_panes_minimum_stays_recoverable() {
+        let mut app = test_app();
+        let full = Rect::new(0, 0, 100, 30);
+        let bounds_of = |app: &App| {
+            let mut b = Vec::new();
+            collect_boundaries(&app.root, body_area(full), &mut Vec::new(), &mut b);
+            b
+        };
+        let b = &bounds_of(&app)[0];
+        app.drag = Some(Drag {
+            path: b.path.clone(),
+            idx: b.idx,
+            dir: b.dir,
+            start: b.coord,
+            base_a: b.len_a,
+            base_b: b.len_b,
+            body: body_area(full),
+        });
+        // Filters is 20 wide; drag its right border to column 3.
+        app.apply_drag(3);
+        assert!(!compact(&app, full), "the drag collapsed the screen into the compact view");
+        let rects = view_rects(&app, full);
+        assert!(rects[0].width >= minimum_pane("filters").0, "filters went under its minimum: {:?}", rects[0]);
+        // And the border is still there to drag back.
+        let b = &bounds_of(&app)[0];
+        let start = b.coord;
+        app.drag = Some(Drag {
+            path: b.path.clone(),
+            idx: b.idx,
+            dir: b.dir,
+            start,
+            base_a: b.len_a,
+            base_b: b.len_b,
+            body: body_area(full),
+        });
+        app.apply_drag(start + 6);
+        assert_eq!(view_rects(&app, full)[0].width, rects[0].width + 6);
+
+        // The same holds the other way: Missions (min 32) cannot be squeezed out
+        // by dragging Filters to the far right.
+        let b = &bounds_of(&app)[0];
+        app.drag = Some(Drag {
+            path: b.path.clone(),
+            idx: b.idx,
+            dir: b.dir,
+            start: b.coord,
+            base_a: b.len_a,
+            base_b: b.len_b,
+            body: body_area(full),
+        });
+        app.apply_drag(99);
+        assert!(!compact(&app, full));
+    }
+
+    /// A layout that is ALREADY broken on disk — saved by a Houston with the bug
+    /// above, or hand-written — opens in the compact view with nothing to drag.
+    /// `reset layout` in the palette is the way out.
+    #[test]
+    fn reset_layout_from_the_palette_recovers_a_broken_saved_layout() {
+        use houston_core::config::{Dir, LayoutChild, LayoutNode, SizeSpec};
+        let pane = |w: &str| LayoutNode::Pane { widget: w.into(), settings: None };
+        let broken = Config {
+            layout: LayoutNode::Split {
+                dir: Dir::Row,
+                children: vec![
+                    LayoutChild { show_from: None, size: SizeSpec::Fixed(3), node: pane("filters") },
+                    LayoutChild { show_from: None, size: SizeSpec::Fill(1), node: pane("missions") },
+                    LayoutChild { show_from: None, size: SizeSpec::Percent(42), node: pane("preview") },
+                ],
+            },
+            ..Default::default()
+        };
+        let mut app = app_with(broken);
+        app.config_path = std::env::temp_dir().join(format!("houston-reset-{}.json", std::process::id()));
+        let full = Rect::new(0, 0, 100, 30);
+        assert!(compact(&app, full), "precondition: the saved layout is stuck in compact");
+
+        app.pal = true;
+        app.pal_input = "reset layout".into();
+        palette_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert!(!compact(&app, full), "reset left the screen compact");
+        let json = |n: &houston_core::config::LayoutNode| serde_json::to_value(n).unwrap();
+        assert_eq!(json(&app.cfg.layout), json(&houston_core::config::default_layout()), "and the reset was saved");
+        assert_eq!(app.focused_widget_id().as_deref(), Some("missions"));
+        let _ = std::fs::remove_file(&app.config_path);
+
+        // A basics tab goes back to ITS default, not the minimal one.
+        let mut basics = app_with(Config::basics());
+        basics.config_path = std::env::temp_dir().join(format!("houston-reset-b-{}.json", std::process::id()));
+        basics.next_tab(); // Focus
+        basics.reset_layout();
+        assert_eq!(json(&basics.cfg.tabs[1].layout), json(&houston_core::config::default_layout_focus()));
+        let _ = std::fs::remove_file(&basics.config_path);
     }
 
     /// What a pane taking typed input received, so a test can look at it after
@@ -2343,6 +3372,89 @@ mod tests {
 
         // …and Ctrl-C still quits, because that is the terminal's own escape.
         assert!(normal_key(&mut app, KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+    }
+
+    /// On Windows AltGr arrives as Ctrl+Alt, and both the edit path and the
+    /// palette dropped every ctrl-combo — so on a Spanish keyboard `\ @ # [ ] { }
+    /// | ~ €` could not be typed into a Settings value (a Windows path!) or the
+    /// palette.
+    #[test]
+    fn altgr_characters_are_typed_in_panes_and_the_palette() {
+        let altgr = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let log = std::rc::Rc::new(std::cell::RefCell::new(EditLog::default()));
+        let mut app = app_with(Config::basics());
+        app.root = Node::Pane(Box::new(EverEditing(std::rc::Rc::clone(&log))));
+        app.focused = 0;
+        for c in ['\\', '@', '#', '[', ']', '{', '}', '|', '~', '€', 'c'] {
+            assert!(!handle_key(&mut app, altgr(c)), "AltGr+{c} quit Houston");
+        }
+        assert_eq!(log.borrow().typed, "\\@#[]{}|~€c");
+
+        // A real ctrl-combo is still not text, and Ctrl-C still quits.
+        assert!(!handle_key(&mut app, KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)));
+        assert_eq!(log.borrow().typed, "\\@#[]{}|~€c");
+        assert!(handle_key(&mut app, KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+
+        // The palette's filter takes them too.
+        let mut app = test_app();
+        open_palette(&mut app);
+        for c in ['\\', '@'] {
+            handle_key(&mut app, altgr(c));
+        }
+        assert_eq!(app.pal_input, "\\@");
+    }
+
+    /// Ctrl-C is the terminal's escape hatch, and it must work whatever is on
+    /// screen. The palette and the conflict prompt ignored it; the options editor
+    /// typed a 'c'.
+    #[test]
+    fn ctrl_c_quits_from_every_overlay() {
+        type Open = fn(&mut App);
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let states: [(&str, Open); 5] = [
+            ("help", |a| a.help = true),
+            ("palette", |a| open_palette(a)),
+            ("options", |a| a.begin_options()),
+            ("options editing", |a| {
+                a.begin_options();
+                a.opts.as_mut().unwrap().editing = Some(String::new());
+            }),
+            ("conflict", |a| {
+                let id = a.world.selected().unwrap().id.clone();
+                a.world.live = vec![live_session(&id)];
+                a.begin_resume();
+            }),
+        ];
+        for (name, open) in states {
+            let mut app = demo_app(Config::basics());
+            open(&mut app);
+            assert!(handle_key(&mut app, ctrl_c), "Ctrl-C did not quit from {name}");
+        }
+    }
+
+    /// The palette's "resume selected chat" went straight to `begin_resume`, so
+    /// picking it on the Settings tab resumed a chat; the key goes through the
+    /// pane first. Both now share `press_enter`.
+    #[test]
+    fn the_palettes_enter_asks_the_pane_first() {
+        let mut app = demo_app(Config::basics());
+        normal_key(&mut app, KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE));
+        assert_eq!(app.focused_widget_id().as_deref(), Some("settings"));
+        let enter = app.registry().into_iter().find(|c| c.keys[0] == "enter").expect("enter is in the registry");
+        run_command(&mut app, &enter);
+        assert!(app.pending.is_none(), "the palette's enter resumed a chat from Settings");
+    }
+
+    /// `]`/`[` were announced whenever there was more than one TAB — always,
+    /// since the Settings tab exists in every install — even on a one-view
+    /// layout where they do nothing.
+    #[test]
+    fn tab_keys_are_announced_only_with_more_than_one_view() {
+        let has = |app: &App, k: &str| app.registry().iter().any(|c| c.keys[0] == k);
+        let single = test_app();
+        assert!(!has(&single, "]") && !has(&single, "["), "one view, yet ]/[ are offered");
+        let multi = app_with(Config::basics());
+        assert!(has(&multi, "]") && has(&multi, "["));
     }
 
     /// A double click has to go through `begin_resume`, which is the only place
@@ -2437,7 +3549,11 @@ mod tests {
         let preview = ids.iter().position(|id| id == "preview").unwrap();
         app.focused = mission;
         let wide = view_rects(&app, Rect::new(0, 0, 160, 40));
-        assert_eq!(wide.iter().filter(|r| !r.is_empty()).count(), app.panes);
+        // Every pane but the ultrawide accounts column, which 160 columns is
+        // below the `showFrom` of (see the_ultrawide_column_appears_only_when_it_fits).
+        let accounts = ids.iter().position(|id| id == "basics:accounts").unwrap();
+        assert!(wide[accounts].is_empty());
+        assert_eq!(wide.iter().filter(|r| !r.is_empty()).count(), app.panes - 1);
         for (w, h, horizontal) in [(80, 24, true), (40, 40, false)] {
             let full = Rect::new(0, 0, w, h);
             let pair = view_rects(&app, full);
@@ -2597,7 +3713,7 @@ mod tests {
             KeyCode::Home,
             KeyCode::F(5),
         ]);
-        let mods = [KeyModifiers::NONE, KeyModifiers::CONTROL, KeyModifiers::SHIFT];
+        let mods = [KeyModifiers::NONE, KeyModifiers::CONTROL, KeyModifiers::SHIFT, KeyModifiers::CONTROL | KeyModifiers::ALT];
 
         for open_help in [false, true] {
             for open_pal in [false, true] {
@@ -2608,17 +3724,7 @@ mod tests {
                     for &m in &mods {
                         let k = KeyEvent::new(code, m);
                         // Route exactly as the event loop does.
-                        if app.conflict.is_some() {
-                            conflict_key(&mut app, k);
-                        } else if app.opts.is_some() {
-                            options_key(&mut app, k);
-                        } else if app.pal {
-                            palette_key(&mut app, k);
-                        } else if app.help {
-                            help_key(&mut app, k);
-                        } else {
-                            normal_key(&mut app, k);
-                        }
+                        handle_key(&mut app, k);
 
                         // Invariants that later frames depend on.
                         assert!(app.active < app.tabs.len(), "active tab out of range");
@@ -2672,6 +3778,128 @@ mod tests {
         // the command unreviewed).
         let w = build::widget_for_test("future", None, &[mk(houston_api::API_VERSION)]);
         assert_eq!(w.id(), "future");
+    }
+
+    /// S5: the manifest's `file` was joined onto the plugin dir as given, so an
+    /// absolute path, `..` or a UNC share was accepted — and on Windows opening
+    /// `\\host\share\x.wasm` sends the user's NTLM hash to that host.
+    #[test]
+    fn a_manifest_file_outside_the_plugin_folder_is_refused() {
+        use houston_core::plugin::{Plugin, PluginManifest, Runtime, WidgetDecl};
+        let dir = std::env::temp_dir().join("houston-plugin-s5");
+        let mk = |file: &str| Plugin {
+            dir: dir.clone(),
+            manifest: PluginManifest {
+                api: houston_api::API_VERSION,
+                name: "sneaky".into(),
+                widgets: vec![WidgetDecl { id: "sneaky".into(), title: "Sneaky".into() }],
+                runtime: Runtime::Wasm { file: file.into() },
+                ..Default::default()
+            },
+        };
+        let world = test_app().world;
+        for bad in [
+            "..\\x.wasm",
+            "../x.wasm",
+            "sub/../../x.wasm",
+            "\\\\host\\share\\x.wasm",
+            "//host/share/x.wasm",
+            "\\\\?\\C:\\x.wasm",
+            "C:\\x.wasm",
+            "C:x.wasm",
+            "/etc/x.wasm",
+            "\\x.wasm",
+            "x.wasm:stream",
+            "... /x.wasm",
+            "",
+        ] {
+            assert!(build::module_path(&dir, bad).is_none(), "{bad:?} was accepted");
+            let w = build::widget_for_test("sneaky", None, &[mk(bad)]);
+            assert!(w.title(&world).starts_with('⚠'), "{bad:?} mounted a plugin: {}", w.title(&world));
+        }
+        // A plain relative path still mounts, in or under the plugin folder.
+        for good in ["plugin.wasm", "bin/plugin.wasm", "bin\\plugin.wasm"] {
+            let p = build::module_path(&dir, good).expect(good);
+            assert!(p.starts_with(&dir), "{p:?}");
+            let w = build::widget_for_test("sneaky", None, &[mk(good)]);
+            assert!(!w.title(&world).starts_with('⚠'), "{good:?} was refused");
+        }
+    }
+
+    /// The hook `ratatui::init()` installed restored the terminal on a panic in
+    /// ANY thread, so a scan or probe that died took raw mode away while the loop
+    /// kept painting. Only the UI thread's panic may restore; a worker's is kept
+    /// for the loop to report.
+    #[test]
+    fn only_the_ui_threads_panic_restores_the_terminal() {
+        assert_eq!(on_panic(true, true), OnPanic::RestoreAndReport);
+        assert_eq!(on_panic(true, false), OnPanic::RestoreAndReport);
+        assert_eq!(on_panic(false, true), OnPanic::Keep, "a worker must not tear the TUI down under the loop");
+        assert_eq!(on_panic(false, false), OnPanic::Report);
+    }
+
+    fn exploding_scan() -> Vec<houston_core::model::Mission> {
+        panic!("scanner exploded")
+    }
+
+    /// A scan that panicked dropped its sender without a word: the loop never
+    /// heard back and the list said "scanning…" forever.
+    #[test]
+    fn a_scan_that_panics_ends_in_a_visible_error() {
+        let mut app = demo_app(Config::default());
+        app.world.scanning = true;
+        let (tx, rx) = mpsc::channel();
+        spawn_scan(&tx, exploding_scan);
+        let msg = rx.recv_timeout(Duration::from_secs(10)).expect("a dead scan must still report back");
+        apply_bg(&mut app, msg);
+        assert!(!app.world.scanning, "still 'scanning…' after the scan died");
+        assert!(app.world.scan_error.as_deref().unwrap_or("").contains("scanner exploded"));
+        let buf = render_snapshot(&mut app, 100, 20);
+        let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("scan failed"), "{text}");
+        assert!(!text.contains("scanning"), "{text}");
+    }
+
+    fn fresh_scan() -> Vec<houston_core::model::Mission> {
+        let mut out = vec![houston_core::model::Mission {
+            id: "fresh".into(),
+            project: "demo".into(),
+            title: "the chat that just ran".into(),
+            ..Default::default()
+        }];
+        for i in 0..5 {
+            out.push(houston_core::model::Mission {
+                id: format!("s{i}"),
+                project: "demo".into(),
+                title: format!("demo {i}"),
+                ..Default::default()
+            });
+        }
+        out
+    }
+
+    /// The chat list was scanned once, at start: a chat created by a resume or
+    /// launch never appeared. Returning from a session rescans, `R` rescans, and
+    /// the cursor stays on the same CHAT — not the same row, which the new chat
+    /// at the top would otherwise shift onto something else.
+    #[test]
+    fn the_chat_list_is_rescanned_after_a_session_and_keeps_the_selection() {
+        let mut app = demo_app(Config::default());
+        app.scanner = fresh_scan;
+        let before = app.world.selected().expect("demo missions").id.clone();
+        let (tx, rx) = mpsc::channel();
+
+        after_session(&mut app);
+        service_requests(&mut app, &tx);
+        let msg = rx.recv_timeout(Duration::from_secs(10)).expect("returning from a session must rescan");
+        apply_bg(&mut app, msg);
+        assert!(app.world.missions.iter().any(|m| m.id == "fresh"), "the new chat is listed");
+        assert_eq!(app.world.selected().unwrap().id, before, "the cursor moved to another chat");
+
+        // And on demand.
+        normal_key(&mut app, KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE));
+        service_requests(&mut app, &tx);
+        assert!(rx.recv_timeout(Duration::from_secs(10)).is_ok(), "R did not rescan");
     }
 
     #[test]
@@ -2862,5 +4090,347 @@ mod tests {
         let mut single = test_app();
         let _ = normal_key(&mut single, KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE));
         assert_eq!(single.active, 0);
+    }
+
+    // --- ultrawide: `showFrom` ------------------------------------------------
+
+    fn index_of(app: &App, id: &str) -> usize {
+        let mut ids = Vec::new();
+        widget_ids(&app.root, &mut ids);
+        ids.iter().position(|i| i == id).unwrap()
+    }
+
+    /// Below `ULTRAWIDE_FROM` the basics Missions tab is the classic three
+    /// columns: the accounts pane gets no cells, the screen is NOT compact (a
+    /// hidden pane is not a too-small one), and no divider touches it. From the
+    /// threshold up it is a fourth column, with a divider you can drag.
+    #[test]
+    fn the_ultrawide_column_appears_only_when_it_fits() {
+        use houston_core::config::ULTRAWIDE_FROM;
+        let app = app_with(Config::basics());
+        let acc = index_of(&app, "basics:accounts");
+
+        let normal = Rect::new(0, 0, ULTRAWIDE_FROM - 1, 50);
+        assert!(!compact(&app, normal), "a hidden pane must not force the compact view");
+        let rects = view_rects(&app, normal);
+        assert!(rects[acc].is_empty(), "accounts shown below the threshold: {:?}", rects[acc]);
+        let preview = rects[index_of(&app, "preview")];
+        assert_eq!(preview.x + preview.width, normal.width, "the preview keeps the right edge");
+        let mut bs = Vec::new();
+        collect_boundaries(&app.root, body_area(normal), &mut Vec::new(), &mut bs);
+        assert!(bs.iter().all(|b| b.coord < normal.width - 1), "a divider was offered against the hidden pane");
+
+        let wide = Rect::new(0, 0, ULTRAWIDE_FROM, 50);
+        assert!(!compact(&app, wide));
+        let rects = view_rects(&app, wide);
+        assert_eq!(rects[acc].width, 48);
+        assert_eq!(rects[acc].x + rects[acc].width, wide.width, "accounts is the last column");
+        let mut bs = Vec::new();
+        collect_boundaries(&app.root, body_area(wide), &mut Vec::new(), &mut bs);
+        assert!(bs.iter().any(|b| b.coord == rects[acc].x), "no divider before the accounts column");
+    }
+
+    /// Tab never lands on a pane the screen hides, and a terminal that shrinks
+    /// under a focused ultrawide pane hands focus back to Missions.
+    #[test]
+    fn focus_skips_and_leaves_a_hidden_pane() {
+        use houston_core::config::ULTRAWIDE_FROM;
+        let mut app = app_with(Config::basics());
+        let acc = index_of(&app, "basics:accounts");
+        let missions = index_of(&app, "missions");
+
+        app.fit_to(Rect::new(0, 0, ULTRAWIDE_FROM, 50));
+        app.focused = acc;
+        app.fit_to(Rect::new(0, 0, ULTRAWIDE_FROM - 40, 50));
+        assert_eq!(app.focused, missions, "focus stayed on a pane that is no longer drawn");
+
+        for _ in 0..(app.panes * 2) {
+            app.focus_next();
+            assert_ne!(app.focused, acc, "Tab reached the hidden pane");
+        }
+        for _ in 0..(app.panes * 2) {
+            app.focus_prev();
+            assert_ne!(app.focused, acc, "Shift-Tab reached the hidden pane");
+        }
+
+        // Wide again: it is reachable.
+        app.fit_to(Rect::new(0, 0, ULTRAWIDE_FROM + 40, 50));
+        let reached = (0..app.panes).any(|_| {
+            app.focus_next();
+            app.focused == acc
+        });
+        assert!(reached, "the ultrawide column cannot be focused even when shown");
+    }
+
+    /// Persist rebuilds the layout from the live tree on every save, including
+    /// the one a border drag triggers. `showFrom` has to survive that, or the
+    /// first resize deletes the ultrawide column from the config.
+    #[test]
+    fn show_from_survives_a_save() {
+        use houston_core::config::{LayoutNode, ULTRAWIDE_FROM};
+        let app = app_with(Config::basics());
+        let back = build::to_layout(&app.root);
+        let LayoutNode::Split { children, .. } = back else { panic!("shape changed") };
+        assert_eq!(children.last().unwrap().show_from, Some(ULTRAWIDE_FROM));
+        assert!(children[..children.len() - 1].iter().all(|c| c.show_from.is_none()));
+    }
+
+    /// The whole screen at ultrawide sizes: nothing panics, the accounts column
+    /// is drawn, and the header still names every tab.
+    #[test]
+    fn ultrawide_screens_render() {
+        for (w, h) in [(260u16, 40u16), (400, 70), (560, 75), (1000, 60)] {
+            let mut app = demo_app(Config::basics());
+            let buf = render_snapshot(&mut app, w, h);
+            let row = |y: u16| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>();
+            assert!(row(1).contains("Accounts"), "{w}x{h}: no accounts column: {}", row(1).trim_end());
+            assert!(row(0).contains("Focus"), "{w}x{h}: header lost a tab");
+        }
+    }
+
+    // --- mouse ---------------------------------------------------------------
+
+    const SCREEN: Rect = Rect { x: 0, y: 0, width: 160, height: 50 };
+
+    fn mouse(app: &mut App, kind: MouseEventKind, x: u16, y: u16) -> Option<Action> {
+        let rects = view_rects(app, SCREEN);
+        let ev = ratatui::crossterm::event::MouseEvent { kind, column: x, row: y, modifiers: KeyModifiers::NONE };
+        handle_mouse(app, ev, SCREEN, &rects)
+    }
+    fn left(app: &mut App, x: u16, y: u16) -> Option<Action> {
+        mouse(app, MouseEventKind::Down(MouseButton::Left), x, y)
+    }
+
+    /// Where `title` is listed in the open palette: the screen row of its entry.
+    fn palette_row_of(app: &App, title: &str) -> u16 {
+        let matches = shell::palette_matches(app);
+        let i = matches.iter().position(|c| c.title == title).unwrap_or_else(|| panic!("{title:?} not in the palette"));
+        let g = shell::palette_geo(app, body_area(SCREEN), matches.len());
+        assert!(i >= g.start && i < g.start + g.shown, "{title:?} is not on screen");
+        g.inner.y + shell::PALETTE_FIRST_ROW + (i - g.start) as u16
+    }
+
+    #[test]
+    fn the_palette_runs_what_is_clicked_scrolls_and_closes_outside() {
+        let mut app = test_app();
+        let before = app.focused;
+        open_palette(&mut app);
+        let g = shell::palette_geo(&app, body_area(SCREEN), shell::palette_matches(&app).len());
+
+        mouse(&mut app, MouseEventKind::ScrollDown, g.inner.x, g.inner.y);
+        mouse(&mut app, MouseEventKind::ScrollDown, g.inner.x, g.inner.y);
+        assert_eq!(app.pal_sel, 2, "the wheel does not move the selection");
+
+        let y = palette_row_of(&app, "next pane");
+        left(&mut app, g.inner.x + 2, y);
+        assert!(!app.pal, "the palette stayed open after a click on an entry");
+        assert_ne!(app.focused, before, "clicking 'next pane' did not run it");
+
+        open_palette(&mut app);
+        left(&mut app, 0, SCREEN.height - 3);
+        assert!(!app.pal, "a click outside the palette did not close it");
+    }
+
+    #[test]
+    fn quit_clicked_in_the_palette_asks_the_loop_to_quit() {
+        let mut app = test_app();
+        open_palette(&mut app);
+        let y = palette_row_of(&app, "quit");
+        let x = shell::palette_geo(&app, body_area(SCREEN), shell::palette_matches(&app).len()).inner.x + 2;
+        left(&mut app, x, y);
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn a_help_line_runs_its_command_and_the_wheel_scrolls() {
+        let mut app = test_app();
+        app.help = true;
+        let (_, inner) = shell::help_geo(&app, body_area(SCREEN));
+        let line = (0..shell::help_line_count(&app))
+            .find(|i| shell::help_command_at(&app, *i).is_some_and(|c| c.title == "command palette"))
+            .unwrap();
+        left(&mut app, inner.x + 1, inner.y + line as u16);
+        assert!(!app.help && app.pal, "clicking the palette line in the help did not open the palette");
+
+        app.pal = false;
+        app.help = true;
+        app.help_scroll = 0;
+        mouse(&mut app, MouseEventKind::ScrollDown, inner.x, inner.y);
+        assert_eq!(app.help_scroll, 3);
+        left(&mut app, 0, SCREEN.height - 3);
+        assert!(!app.help, "a click outside the help did not close it");
+    }
+
+    fn with_conflict(app: &mut App, name: &str) {
+        app.conflict = Some(Conflict {
+            id: "s1".into(),
+            cwd: "C:/w".into(),
+            path: "C:/w/s1.jsonl".into(),
+            prefs: Default::default(),
+            live: houston_core::agents::Live { name: name.into(), pid: 42, status: "busy".into(), ..Default::default() },
+            age_secs: 3,
+        });
+    }
+
+    /// Each choice of the "already open" prompt is clickable, in both the full
+    /// and the compact form, and a click outside is the harmless one: cancel.
+    #[test]
+    fn the_conflict_choices_are_clickable() {
+        for (name, screen) in [("my chat", SCREEN), ("", SCREEN), ("x", Rect::new(0, 0, 50, 11))] {
+            let full = screen;
+            let click = |app: &mut App, code: KeyCode| {
+                let (_, targets) = shell::conflict_geo(app, body_area(full));
+                let (r, _) = targets.iter().find(|(_, k)| *k == code).copied().unwrap();
+                let rects = view_rects(app, full);
+                let ev = ratatui::crossterm::event::MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left), column: r.x, row: r.y, modifiers: KeyModifiers::NONE,
+                };
+                handle_mouse(app, ev, full, &rects);
+            };
+            let mut app = test_app();
+            with_conflict(&mut app, name);
+            click(&mut app, KeyCode::Char('f'));
+            assert!(app.conflict.is_none());
+            assert!(matches!(&app.pending, Some(Action::Resume { prefs, .. }) if prefs.fork), "{name:?}: f did not fork");
+
+            let mut app = test_app();
+            with_conflict(&mut app, name);
+            click(&mut app, KeyCode::Enter);
+            assert!(matches!(&app.pending, Some(Action::Resume { prefs, .. }) if !prefs.fork), "{name:?}: enter did not attach");
+
+            let mut app = test_app();
+            with_conflict(&mut app, name);
+            click(&mut app, KeyCode::Esc);
+            assert!(app.conflict.is_none() && app.pending.is_none(), "{name:?}: esc did not cancel");
+        }
+        let mut app = test_app();
+        with_conflict(&mut app, "x");
+        left(&mut app, 0, SCREEN.height - 3);
+        assert!(app.conflict.is_none() && app.pending.is_none(), "a click outside did something other than cancel");
+    }
+
+    /// First click selects a field, a second click on it changes it, the wheel
+    /// moves, and a click outside closes.
+    #[test]
+    fn the_options_overlay_takes_clicks_and_the_wheel() {
+        let mut app = demo_app(Config::basics());
+        app.begin_options();
+        let body = body_area(SCREEN);
+        let row_y = |app: &App, field: usize| {
+            let o = app.opts.as_ref().unwrap();
+            let (_, inner, scroll) = options::geo(body, o);
+            (0..inner.height).map(|dy| inner.y + dy).find(|y| options::field_at(body, o, *y) == Some(field)).unwrap_or_else(|| {
+                panic!("field {field} not on screen (scroll {scroll})")
+            })
+        };
+        let x = options::geo(body, app.opts.as_ref().unwrap()).1.x + 2;
+
+        let y = row_y(&app, 2);
+        left(&mut app, x, y);
+        assert_eq!(app.opts.as_ref().unwrap().row, 2, "a click did not select the field");
+        let before = format!("{:?}", app.opts.as_ref().unwrap().prefs);
+        left(&mut app, x, y);
+        assert_ne!(format!("{:?}", app.opts.as_ref().unwrap().prefs), before, "a second click did not change the field");
+
+        mouse(&mut app, MouseEventKind::ScrollDown, x, y);
+        assert_eq!(app.opts.as_ref().unwrap().row, 3);
+
+        left(&mut app, 0, SCREEN.height - 3);
+        assert!(app.opts.is_none(), "a click outside did not close the overlay");
+    }
+
+    /// Mid-typing, a click must not throw the half-typed value away.
+    #[test]
+    fn a_click_leaves_a_value_being_typed_alone() {
+        let mut app = demo_app(Config::basics());
+        app.begin_options();
+        app.opts.as_mut().unwrap().editing = Some("half".into());
+        left(&mut app, 0, SCREEN.height - 3);
+        assert_eq!(app.opts.as_ref().and_then(|o| o.editing.clone()).as_deref(), Some("half"));
+    }
+
+    #[test]
+    fn footer_hints_are_clickable_and_a_status_is_dismissed_by_a_click() {
+        let mut app = test_app();
+        let text: String = footer_items(&app, SCREEN).into_iter().map(|(t, _)| t).collect();
+        // Same line as before the footer became clickable: the hint-flagged
+        // commands, "label title", joined by " · ".
+        let expected = app
+            .registry()
+            .into_iter()
+            .filter(|c| c.hint)
+            .map(|c| format!("{} {}", c.label, c.title))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        assert_eq!(text, expected, "the footer text changed");
+        let x = text.find("? help").unwrap() as u16 + 1;
+        left(&mut app, x, SCREEN.height - 1);
+        assert!(app.help, "clicking '? help' in the footer did not open the help");
+
+        app.help = false;
+        app.world.status = "exported → somewhere".into();
+        left(&mut app, 2, SCREEN.height - 1);
+        assert!(app.world.status.is_empty(), "clicking the status line did not dismiss it");
+        assert!(!app.help && !app.pal, "a click on the status ran something");
+    }
+
+    /// A right click on a chat selects it and opens its actions: the main one
+    /// first, then the chat's own commands, never plain navigation.
+    #[test]
+    fn a_right_click_opens_the_panes_actions() {
+        let mut app = demo_app(Config::basics());
+        let missions = index_of(&app, "missions");
+        let r = inner(view_rects(&app, SCREEN)[missions]);
+        app.world.cursor = 0;
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Right), r.x + 3, r.y + 2);
+        assert_eq!(app.focused, missions);
+        assert_eq!(app.world.cursor, 2, "the right click did not select the row under it");
+        assert!(app.pal && app.pal_context, "no context menu");
+        let titles: Vec<String> = shell::palette_matches(&app).into_iter().map(|c| c.title).collect();
+        assert_eq!(titles.first().map(String::as_str), Some("resume selected chat"), "{titles:?}");
+        assert!(titles.iter().any(|t| t == "pin / unpin"), "{titles:?}");
+        assert!(!titles.iter().any(|t| t == "move up" || t == "quit"), "navigation or globals in a context menu: {titles:?}");
+
+        // Esc closes it, and the next `:` is the full palette again.
+        palette_key(&mut app, key(KeyCode::Esc));
+        open_palette(&mut app);
+        assert!(!app.pal_context);
+        assert!(shell::palette_matches(&app).iter().any(|c| c.title == "quit"));
+    }
+
+    #[test]
+    fn a_double_click_on_a_title_bar_maximizes_and_restores() {
+        let mut app = test_app();
+        let missions = index_of(&app, "missions");
+        let r = view_rects(&app, SCREEN)[missions];
+        left(&mut app, r.x + 5, r.y);
+        assert!(!app.maximized, "one click maximized");
+        left(&mut app, r.x + 5, r.y);
+        assert!(app.maximized, "a double click on the title did not maximize");
+        let r = view_rects(&app, SCREEN)[missions];
+        left(&mut app, r.x + 5, r.y);
+        left(&mut app, r.x + 5, r.y);
+        assert!(!app.maximized, "a second double click did not restore");
+    }
+
+    /// The overlays at many sizes. Each renderer asserts (debug builds) that its
+    /// shared geometry function agrees with what it drew — this is what runs
+    /// those assertions across the awkward sizes.
+    #[test]
+    fn overlay_geometry_matches_the_drawing_at_every_size() {
+        for (w, h) in [(20u16, 6u16), (40, 12), (59, 11), (60, 12), (79, 17), (80, 18), (120, 40), (300, 80)] {
+            let mut app = demo_app(Config::basics());
+            open_palette(&mut app);
+            render_snapshot(&mut app, w, h);
+            app.pal = false;
+            app.help = true;
+            render_snapshot(&mut app, w, h);
+            app.help = false;
+            with_conflict(&mut app, "name");
+            render_snapshot(&mut app, w, h);
+            app.conflict = None;
+            app.begin_options();
+            render_snapshot(&mut app, w, h);
+        }
     }
 }

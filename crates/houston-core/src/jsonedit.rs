@@ -1,9 +1,14 @@
 //! Surgical edits to JSON config files that OTHER programs own (Claude Code's
 //! `.claude.json` and `settings.json`): read → patch the top-level object →
 //! atomic write, under an advisory lock. Unrelated fields are carried through
-//! untouched, so nothing we don't model is ever dropped; the file is
-//! re-indented with sorted keys, which matches how Claude Code itself rewrites
-//! these files.
+//! untouched, so nothing we don't model is ever dropped, and keys keep the
+//! order they had in the file (serde_json's `preserve_order`; new keys go at
+//! the end). Only the indentation is Houston's.
+//!
+//! The lock only excludes other Houstons: Claude Code writes these files
+//! without it. So a patch re-reads the file just before writing, and if
+//! somebody changed it in between, replays the same top-level edits onto the
+//! new contents (once) instead of overwriting them with a stale copy.
 
 use crate::flock;
 use serde_json::{Map, Value};
@@ -13,14 +18,22 @@ use std::time::Duration;
 /// How long a patch waits for another writer of the same file.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 
-/// A top-level JSON object. `serde_json::Map` preserves insertion order by
-/// default; the crate is built with `preserve_order` off, so keys come out
-/// sorted — matching Claude Code's own rewrites.
+/// A top-level JSON object. Built with serde_json's `preserve_order`, so keys
+/// keep the order they were read in — a patch must not reshuffle a file another
+/// program owns.
 pub type Obj = Map<String, Value>;
 
 /// Edit the top-level object of the JSON file at `path` under an advisory lock.
 /// A missing file starts from `{}` when `create`, else it's an error. The result
 /// is written via unique-temp + rename, keeping the original file's mode.
+///
+/// What `f` changes is captured as a set of top-level edits (key set to a value,
+/// or removed) and applied to the file's own object, which is what keeps the key
+/// order and lets the edits be replayed. If the file changed on disk while `f`
+/// ran, the edits are replayed onto the new contents and checked again; a
+/// second change in that window is an error rather than a lost write. A
+/// concurrent change to the SAME top-level key Houston edits is overwritten:
+/// that key is Houston's edit.
 pub fn patch<F>(path: &Path, create: bool, f: F) -> std::io::Result<()>
 where
     F: FnOnce(&mut Obj) -> std::io::Result<()>,
@@ -34,23 +47,83 @@ where
     let _lk = flock::acquire(&lock_path, LOCK_WAIT)
         .map_err(|e| std::io::Error::other(format!("config busy in another process: {e}")))?;
 
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => b"{}".to_vec(),
-        Err(e) => return Err(e),
-    };
+    let mut seen = read_raw(path)?;
+    if seen.is_none() && !create {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("{} not found", path.display())));
+    }
+    let mut base = parse_obj(path, seen.as_deref())?;
+    let mut edited = base.clone();
+    f(&mut edited)?;
+    let edits = diff(&base, &edited);
+    for attempt in 0..2 {
+        apply(&mut base, &edits);
+        let mut out = serde_json::to_vec_pretty(&base)?;
+        out.push(b'\n');
+        let now = read_raw(path)?;
+        if now == seen {
+            return write_atomic(path, &out);
+        }
+        if attempt == 1 {
+            break;
+        }
+        // Somebody (Claude, most likely) wrote the file after we read it.
+        // Writing `out` now would put back the stale copy and drop their change.
+        base = parse_obj(path, now.as_deref())?;
+        seen = now;
+    }
+    Err(std::io::Error::other(format!(
+        "{} kept changing while Houston edited it; nothing was written — try again",
+        path.display()
+    )))
+}
+
+/// The file's bytes, or `None` when it does not exist.
+fn read_raw(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Parse file bytes (`None` = missing = `{}`) into the top-level object.
+fn parse_obj(path: &Path, bytes: Option<&[u8]>) -> std::io::Result<Obj> {
+    let bytes = bytes.unwrap_or(b"{}");
     // Strip a UTF-8 BOM some editors prepend; serde would reject it.
-    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes).to_vec();
-    let mut obj: Obj = match serde_json::from_slice::<Value>(&bytes) {
-        Ok(Value::Object(m)) => m,
-        Ok(Value::Null) => Obj::new(),
-        Ok(_) => return Err(std::io::Error::other(format!("{} is not a JSON object", path.display()))),
-        Err(e) => return Err(std::io::Error::other(format!("{} is not valid JSON: {e}", path.display()))),
-    };
-    f(&mut obj)?;
-    let mut out = serde_json::to_vec_pretty(&Value::Object(obj))?;
-    out.push(b'\n');
-    write_atomic(path, &out)
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    match serde_json::from_slice::<Value>(bytes) {
+        Ok(Value::Object(m)) => Ok(m),
+        Ok(Value::Null) => Ok(Obj::new()),
+        Ok(_) => Err(std::io::Error::other(format!("{} is not a JSON object", path.display()))),
+        Err(e) => Err(std::io::Error::other(format!("{} is not valid JSON: {e}", path.display()))),
+    }
+}
+
+/// The top-level edits that turn `before` into `after`: `Some` sets a key,
+/// `None` removes it. Keys new in `after` come in `after`'s order.
+fn diff(before: &Obj, after: &Obj) -> Vec<(String, Option<Value>)> {
+    let mut edits: Vec<(String, Option<Value>)> = after
+        .iter()
+        .filter(|(k, v)| before.get(*k) != Some(*v))
+        .map(|(k, v)| (k.clone(), Some(v.clone())))
+        .collect();
+    edits.extend(before.keys().filter(|k| !after.contains_key(*k)).map(|k| (k.clone(), None)));
+    edits
+}
+
+/// Apply `diff`'s edits in place. An existing key keeps its position; removal
+/// shifts rather than swaps, so the keys after it keep their order too.
+fn apply(obj: &mut Obj, edits: &[(String, Option<Value>)]) {
+    for (k, v) in edits {
+        match v {
+            Some(v) => {
+                obj.insert(k.clone(), v.clone());
+            }
+            None => {
+                obj.shift_remove(k);
+            }
+        }
+    }
 }
 
 /// Read and parse a JSON object from `path` (no lock: the rename-based writers
@@ -79,7 +152,7 @@ pub fn sub_object(obj: &Obj, key: &str) -> std::io::Result<Obj> {
 /// keeps configs tidy.
 pub fn set_sub_object(obj: &mut Obj, key: &str, sub: Obj) {
     if sub.is_empty() {
-        obj.remove(key);
+        obj.shift_remove(key);
     } else {
         obj.insert(key.to_string(), Value::Object(sub));
     }
@@ -97,6 +170,53 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn top_keys(p: &Path) -> Vec<String> {
+        read_obj(p).unwrap().keys().cloned().collect()
+    }
+
+    /// Every patch used to rewrite the whole file in alphabetical order.
+    #[test]
+    fn patch_keeps_the_key_order_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("settings.json");
+        std::fs::write(&p, r#"{"zeta":1,"model":"opus","alpha":{"z":1,"a":2},"mid":true,"beta":2,"omega":3}"#)
+            .unwrap();
+        patch(&p, false, |obj| {
+            obj.insert("mid".into(), Value::from(false)); // in place
+            // `Map::remove` is a swap_remove under preserve_order: on its own it
+            // would move "omega" into this slot. The patch must not.
+            obj.remove("model");
+            obj.insert("new".into(), Value::from(1)); // appended
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(top_keys(&p), ["zeta", "alpha", "mid", "beta", "omega", "new"]);
+        let nested: Vec<String> = read_obj(&p).unwrap()["alpha"].as_object().unwrap().keys().cloned().collect();
+        assert_eq!(nested, ["z", "a"], "nested objects keep their order too");
+        assert_eq!(read_obj(&p).unwrap()["mid"], false);
+    }
+
+    /// Claude writes these files without Houston's lock. A write that lands
+    /// between the read and the rename must survive the patch.
+    #[test]
+    fn a_concurrent_external_write_is_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(".claude.json");
+        std::fs::write(&p, r#"{"numStartups":1,"keep":"x"}"#).unwrap();
+        patch(&p, false, |obj| {
+            // The "other program": rewrites the file while Houston is editing.
+            std::fs::write(&p, r#"{"numStartups":2,"keep":"x","claudeAdded":true}"#).unwrap();
+            obj.insert("mcpServers".into(), serde_json::json!({"a": {"command": "x"}}));
+            Ok(())
+        })
+        .unwrap();
+        let back = read_obj(&p).unwrap();
+        assert_eq!(back["numStartups"], 2, "the external change survives");
+        assert_eq!(back["claudeAdded"], true);
+        assert_eq!(back["mcpServers"]["a"]["command"], "x", "and so does Houston's");
+        assert_eq!(top_keys(&p), ["numStartups", "keep", "claudeAdded", "mcpServers"]);
+    }
 
     #[test]
     fn patch_preserves_unrelated_fields_exactly() {

@@ -1,9 +1,12 @@
 //! The scan cache: remembers the parsed Mission of every transcript keyed by
-//! path and validated by (size, mtime), so TUI launches and rescans only
-//! re-read files that actually changed. A pure accelerator: any load/save
-//! problem simply means a full re-parse. Same on-disk SHAPE as v1 but its own
-//! FILE (`<store>/scan-cache-v2.json`): while v1 and v2 coexist on the same
-//! machine, neither may clobber the other's warm cache.
+//! its LOGICAL key (`<project>/<file>`, see `logical_key`) and validated by
+//! (size, mtime), so TUI launches and rescans only re-read files that actually
+//! changed. A pure accelerator: any load/save problem simply means a full
+//! re-parse. Its own FILE (`<store>/scan-cache-v2.json`), apart from v1's.
+//!
+//! Stamped with `PARSER_VERSION`: (size, mtime) says whether the FILE changed,
+//! not whether the PARSER did, and without the stamp a parser fix never reached
+//! a transcript that is no longer being written — which is most of them.
 
 use crate::model::Mission;
 use crate::paths::store_dir;
@@ -11,6 +14,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// Bump whenever `parse_file` would produce a different Mission from the same
+/// bytes (a field read differently, a new sanitizer, a new precedence). A cache
+/// written under another version is discarded whole on load.
+///
+/// 1 was the implicit version of every cache written before the stamp existed
+/// (it deserializes as 0, which is just as stale).
+pub const PARSER_VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize, Clone)]
 struct Entry {
@@ -22,7 +33,20 @@ struct Entry {
 
 #[derive(Serialize, Deserialize, Default)]
 struct OnDisk {
+    #[serde(default)]
+    version: u32,
     entries: HashMap<String, Entry>,
+}
+
+/// The logical identity of a transcript: its project dir and file name. The
+/// same rule as `claude_settings::history_in` and `Mission::key`, and for the
+/// same reason: on Windows the same physical file is reached through several
+/// junctioned roots, and canonicalizing paths across junctions is unreliable,
+/// while `<project>/<file>` is the same under every root.
+pub(crate) fn logical_key(path: &Path) -> String {
+    let proj = path.parent().and_then(Path::file_name).unwrap_or_default();
+    let file = path.file_name().unwrap_or_default();
+    format!("{}/{}", proj.to_string_lossy(), file.to_string_lossy())
 }
 
 pub struct Cache {
@@ -43,24 +67,28 @@ impl Cache {
         let entries = fs::read(&path)
             .ok()
             .and_then(|b| serde_json::from_slice::<OnDisk>(&b).ok())
+            .filter(|d| d.version == PARSER_VERSION)
             .map(|d| d.entries)
             .unwrap_or_default();
         Cache { path, entries, used: HashSet::new(), dirty: false }
     }
 
-    /// The cached mission if the file is unchanged.
+    /// The cached mission if the file is unchanged. Its `path` is the one asked
+    /// about, whichever root the entry was first parsed through.
     pub fn lookup(&mut self, path: &Path, fi: &fs::Metadata) -> Option<Mission> {
-        let key = path.to_string_lossy().into_owned();
+        let key = logical_key(path);
         let e = self.entries.get(&key)?;
         if e.size != fi.len() || e.mtime_ns != super::mtime_ns(fi) {
             return None;
         }
+        let mut m = e.mission.clone();
+        m.path = path.to_string_lossy().into_owned();
         self.used.insert(key);
-        Some(e.mission.clone())
+        Some(m)
     }
 
     pub fn put(&mut self, path: &Path, fi: &fs::Metadata, m: &Mission) {
-        let key = path.to_string_lossy().into_owned();
+        let key = logical_key(path);
         self.entries.insert(
             key.clone(),
             Entry { size: fi.len(), mtime_ns: super::mtime_ns(fi), mission: m.clone() },
@@ -76,24 +104,15 @@ impl Cache {
             return;
         }
         self.entries.retain(|k, _| self.used.contains(k));
-        let disk = OnDisk { entries: std::mem::take(&mut self.entries) };
+        let disk = OnDisk { version: PARSER_VERSION, entries: std::mem::take(&mut self.entries) };
         if let Some(dir) = self.path.parent() {
             let _ = fs::create_dir_all(dir);
         }
         if let Ok(b) = serde_json::to_vec(&disk) {
-            // Uniquely-named temp: a fixed ".tmp" lets two processes writing at
-            // once (two TUIs, or a TUI and `houston scan`) interleave into the
-            // same file and rename half a document into place. The cache is only
-            // an accelerator, but a corrupt one costs a full re-parse of every
-            // transcript on the next launch.
-            let tmp = self.path.with_extension(format!("json.{}.tmp", std::process::id()));
-            if fs::write(&tmp, b).is_ok() {
-                if fs::rename(&tmp, &self.path).is_err() {
-                    let _ = fs::remove_file(&tmp);
-                }
-            } else {
-                let _ = fs::remove_file(&tmp);
-            }
+            // Two processes may save at once (two TUIs, or a TUI and `houston
+            // scan`); `atomic::write` gives each its own temp and renames whole
+            // documents only. Best-effort: a failed save costs a re-parse.
+            let _ = crate::atomic::write(&self.path, &b);
         }
         self.entries = disk.entries;
     }
@@ -133,6 +152,34 @@ mod tests {
         let fi2 = fs::metadata(&file).unwrap();
         let mut c3 = Cache::load_from(cache_path);
         assert!(c3.lookup(&file, &fi2).is_none(), "changed file must miss");
+    }
+
+    /// An unchanged transcript must still be re-parsed after a parser change:
+    /// (size, mtime) cannot see that, the version stamp can.
+    #[test]
+    fn a_different_parser_version_discards_the_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("p").join("s.jsonl");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n").unwrap();
+        let fi = fs::metadata(&file).unwrap();
+        let cache_path = tmp.path().join("cache.json");
+
+        let mut c = Cache::load_from(cache_path.clone());
+        c.put(&file, &fi, &crate::scan::parse_file(&file).unwrap());
+        c.save();
+        assert!(Cache::load_from(cache_path.clone()).lookup(&file, &fi).is_some(), "same version hits");
+
+        // Same file, same metadata, cache written by another parser version.
+        let mut disk: serde_json::Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+        disk["version"] = serde_json::json!(PARSER_VERSION - 1);
+        fs::write(&cache_path, serde_json::to_vec(&disk).unwrap()).unwrap();
+        assert!(Cache::load_from(cache_path.clone()).lookup(&file, &fi).is_none(), "old version must miss");
+
+        // A pre-stamp cache (no version at all) is just as stale.
+        disk.as_object_mut().unwrap().remove("version");
+        fs::write(&cache_path, serde_json::to_vec(&disk).unwrap()).unwrap();
+        assert!(Cache::load_from(cache_path).lookup(&file, &fi).is_none(), "unstamped cache must miss");
     }
 
     #[test]

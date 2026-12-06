@@ -6,7 +6,7 @@
 
 use anyhow::{anyhow, Context};
 use houston_core::accounts::{self, Account};
-use houston_core::fleet::{self, Obj};
+use houston_core::fleet::{self, AddOutcome, Obj, Sub};
 
 /// The accounts to apply to. At least one is required — the source account is
 /// the one the real `claude` runs against.
@@ -78,7 +78,7 @@ pub fn policy(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         Some("sync") => {
-            let key = args.get(1).filter(|k| !k.starts_with("--")).cloned();
+            let key = sync_key(&args[1..]);
             let all = args.iter().any(|a| a == "--all");
             let apply = args.iter().any(|a| a == "--apply");
             let from = args
@@ -105,7 +105,7 @@ pub fn policy(args: &[String]) -> anyhow::Result<()> {
                 let rows = if apply {
                     policy::sync(&accs, &source, key)
                 } else {
-                    policy::plan(&accs, &source, key).into_iter().map(|(id, c)| (id, Ok(c))).collect()
+                    policy::plan_checked(&accs, &source, key)
                 };
                 for (id, res) in rows {
                     match res {
@@ -159,6 +159,26 @@ pub fn policy(args: &[String]) -> anyhow::Result<()> {
     }
 }
 
+/// The key named in `policy sync …`: the first positional argument, wherever it
+/// sits. It used to be "the argument right after `sync`", so the equally natural
+/// `policy sync --from work permissions` read `--from` as the key slot, found a
+/// flag there, and failed with "name a key".
+fn sync_key(args: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--from" {
+            i += 2; // the flag and its value
+            continue;
+        }
+        if !a.starts_with("--") {
+            return Some(a.clone());
+        }
+        i += 1;
+    }
+    None
+}
+
 fn mark(applied: bool) -> &'static str {
     if applied { "+" } else { "would set" }
 }
@@ -174,6 +194,92 @@ fn unknown_key(key: &str) -> anyhow::Error {
 
 // --------------------------------------------------------------------- mcp --
 
+/// The arguments that belong to `claude mcp add` itself: everything before a
+/// `--`. What follows is the server's OWN command line, where `-s project` is
+/// an argument to the server and says nothing about Houston's scope.
+fn own_args(args: &[String]) -> &[String] {
+    match args.iter().position(|a| a == "--") {
+        Some(i) => &args[..i],
+        None => args,
+    }
+}
+
+/// Whether the arguments ask `claude mcp add` for a scope other than `user`
+/// (`-s X`, `--scope X`, `--scope=X`), looking only before `--`.
+fn asks_for_non_user_scope(args: &[String]) -> bool {
+    let own = own_args(args);
+    own.iter().enumerate().any(|(i, a)| {
+        if a == "-s" || a == "--scope" {
+            own.get(i + 1).map(String::as_str) != Some("user")
+        } else if let Some(v) = a.strip_prefix("--scope=").or_else(|| a.strip_prefix("-s=")) {
+            v != "user"
+        } else {
+            false
+        }
+    })
+}
+
+/// Read every account's map strictly, naming the account that failed.
+fn read_all(accs: &[Account], sub: Sub) -> anyhow::Result<Vec<Obj>> {
+    accs.iter()
+        .map(|a| fleet::read_sub(a, sub).with_context(|| format!("account-{}: reading its {}s", a.id, sub.noun())))
+        .collect()
+}
+
+/// Print what an add-style operation did, removals included, and fail if any
+/// account could not be updated.
+fn report_add(sub: Sub, accs: &[Account], out: &AddOutcome, rm_hint: &str) -> anyhow::Result<()> {
+    let src = &accs[0].id;
+    for k in &out.vanished {
+        println!(
+            "! {} {k:?} disappeared from account-{src} while claude ran. It was NOT removed from the other \
+             accounts; to remove it everywhere on purpose: {rm_hint} {k}",
+            sub.noun()
+        );
+    }
+    if out.changed.is_empty() {
+        println!("houston: claude made no change in account-{src}; nothing to propagate");
+        return Ok(());
+    }
+    let updated = out.results.iter().filter(|(_, r)| matches!(r, Ok(true))).count();
+    let failed: Vec<(&String, &std::io::Error)> =
+        out.results.iter().filter_map(|(id, r)| r.as_ref().err().map(|e| (id, e))).collect();
+    let present = accs.len() - failed.len();
+    for k in fleet::keys(std::slice::from_ref(&out.changed)) {
+        let scope = if failed.is_empty() {
+            format!("all {} accounts", accs.len())
+        } else {
+            format!("{present} of {} accounts", accs.len())
+        };
+        println!("✓ {} {k:?} in {scope} (copied to {updated} that differed)", sub.noun());
+    }
+    for (id, e) in &failed {
+        println!("! account-{id}: not updated: {e}");
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow!("{} account(s) could not be updated", failed.len()))
+    }
+}
+
+/// Apply one patch to every account and print an honest summary: which
+/// accounts actually changed, not "all N" regardless.
+fn patch_everywhere(accs: &[Account], sub: Sub, set: &Obj, remove: &[String]) -> (Vec<String>, Vec<String>) {
+    let (mut changed, mut failed) = (Vec::new(), Vec::new());
+    for a in accs {
+        match fleet::patch_sub(a, sub, set, remove) {
+            Ok(true) => changed.push(format!("account-{}", a.id)),
+            Ok(false) => {}
+            Err(e) => {
+                println!("! account-{}: {e}", a.id);
+                failed.push(a.id.clone());
+            }
+        }
+    }
+    (changed, failed)
+}
+
 /// ```text
 /// houston mcp add <name> [claude mcp add flags/args...]
 /// houston mcp add-json <name> '<json>'
@@ -186,61 +292,100 @@ pub fn mcp(args: &[String]) -> anyhow::Result<()> {
         Some(sub @ ("add" | "add-json")) => {
             // Only the USER scope propagates: local/project scopes are
             // per-directory and mean nothing in another account.
-            for (i, a) in args.iter().enumerate() {
-                if (a == "-s" || a == "--scope") && args.get(i + 1).map(String::as_str) != Some("user") {
-                    return Err(anyhow!(
-                        "only user-scope servers propagate across accounts; for local/project scope use claude directly"
-                    ));
-                }
+            if asks_for_non_user_scope(&args[1..]) {
+                return Err(anyhow!(
+                    "only user-scope servers propagate across accounts; for local/project scope use claude directly"
+                ));
             }
-            let src = &accs[0];
-            let before = fleet::mcp_servers(src);
-            let mut claude_args: Vec<String> =
-                vec!["mcp".into(), sub.into(), "--scope".into(), "user".into()];
+            // The documented form puts the name first. When the source already
+            // has it, `claude mcp add` refuses (or changes nothing) — and the
+            // accounts that LACK it would never get it. So the run is skipped
+            // and the existing definition is what propagates.
+            let name = args.get(1).filter(|a| !a.starts_with('-')).cloned();
+            let already = match &name {
+                Some(n) => fleet::mcp_servers(&accs[0])
+                    .with_context(|| format!("account-{}: reading its mcp servers; nothing was changed", accs[0].id))?
+                    .contains_key(n),
+                None => false,
+            };
+            let mut claude_args: Vec<String> = vec!["mcp".into(), sub.into(), "--scope".into(), "user".into()];
             claude_args.extend(args[1..].iter().cloned());
-            let status = fleet::run_claude(src, &claude_args).context("running claude mcp")?;
-            if !status.success() {
-                // claude already printed why.
-                std::process::exit(status.code().unwrap_or(1));
-            }
-            let after = fleet::mcp_servers(src);
-            let (changed, removed) = fleet::diff(&before, &after);
-            if changed.is_empty() && removed.is_empty() {
-                println!("houston: claude made no user-scope change; nothing to propagate");
-                return Ok(());
-            }
-            for a in &accs[1..] {
-                fleet::patch_mcp(a, &changed, &removed).with_context(|| format!("account {}", a.id))?;
-            }
-            for k in fleet::keys(&[changed]) {
-                println!("✓ mcp server {k:?} propagated to all {} accounts", accs.len());
-            }
-            Ok(())
+            let out = fleet::add_and_propagate(
+                &accs,
+                Sub::Mcp,
+                |_| name.iter().cloned().collect(),
+                |src| {
+                    if already {
+                        let n = name.as_deref().unwrap_or_default();
+                        println!(
+                            "houston: account-{} already has mcp server {n:?}; copying ITS definition to the accounts \
+                             that lack or differ from it (to change it: houston mcp rm {n}, then add it again)",
+                            src.id
+                        );
+                        return Ok(());
+                    }
+                    let status = fleet::run_claude(src, &claude_args).context("running claude mcp")?;
+                    if !status.success() {
+                        // claude already printed why.
+                        std::process::exit(status.code().unwrap_or(1));
+                    }
+                    Ok(())
+                },
+            )?;
+            report_add(Sub::Mcp, &accs, &out, "houston mcp rm")
         }
         Some("rm") | Some("remove") => {
             let name = args.get(1).ok_or_else(|| anyhow!("usage: houston mcp rm <name>"))?;
-            for a in &accs {
-                fleet::patch_mcp(a, &Obj::new(), std::slice::from_ref(name))
-                    .with_context(|| format!("account {}", a.id))?;
+            let (removed, failed) = patch_everywhere(&accs, Sub::Mcp, &Obj::new(), std::slice::from_ref(name));
+            if removed.is_empty() && failed.is_empty() {
+                println!("houston: no account has mcp server {name:?}; nothing removed");
+            } else if !removed.is_empty() {
+                println!(
+                    "✓ mcp server {name:?} removed from {} of {} accounts ({})",
+                    removed.len(),
+                    accs.len(),
+                    removed.join(", ")
+                );
             }
-            println!("✓ mcp server {name:?} removed from all {} accounts", accs.len());
-            Ok(())
+            if failed.is_empty() {
+                Ok(())
+            } else {
+                Err(anyhow!("{} account(s) could not be updated: {}", failed.len(), failed.join(", ")))
+            }
         }
         None | Some("ls") | Some("list") => {
-            let per: Vec<Obj> = accs.iter().map(fleet::mcp_servers).collect();
-            let names = fleet::keys(&per);
-            if names.is_empty() {
+            let per = read_each(&accs, Sub::Mcp);
+            let ok: Vec<Obj> = per.iter().filter_map(|r| r.as_ref().ok().cloned()).collect();
+            let names = fleet::keys(&ok);
+            if names.is_empty() && ok.len() == accs.len() {
                 println!("no user-scope MCP servers. Add one:  houston mcp add <name> -- <command>");
                 return Ok(());
             }
-            print_table("MCP SERVER", &names, &accs, |name, i| {
-                if per[i].contains_key(name) { "✓".into() } else { "—".into() }
+            print_table("MCP SERVER", &names, &accs, |name, i| match &per[i] {
+                Ok(m) if m.contains_key(name) => "✓".into(),
+                Ok(_) => "—".into(),
+                Err(_) => "?".into(),
             });
+            print_unreadable(&accs, &per);
             Ok(())
         }
         Some(other) => Err(anyhow!(
             "unknown mcp subcommand: {other} (add <name> … | add-json <name> <json> | rm <name> | ls)"
         )),
+    }
+}
+
+/// Every account's map, keeping failures per account (for the tables, where
+/// one unreadable account must show as unknown rather than as "has nothing").
+fn read_each(accs: &[Account], sub: Sub) -> Vec<std::io::Result<Obj>> {
+    accs.iter().map(|a| fleet::read_sub(a, sub)).collect()
+}
+
+fn print_unreadable(accs: &[Account], per: &[std::io::Result<Obj>]) {
+    for (a, r) in accs.iter().zip(per) {
+        if let Err(e) = r {
+            println!("? account-{}: could not be read: {e}", a.id);
+        }
     }
 }
 
@@ -262,63 +407,75 @@ pub fn plugin(args: &[String]) -> anyhow::Result<()> {
     match args.first().map(String::as_str) {
         Some("install") => {
             let spec = args.get(1).ok_or_else(|| anyhow!("usage: houston plugin install <spec>"))?;
-            let src = &accs[0];
-            let before = fleet::enabled_plugins(src);
-            let status = fleet::run_claude(src, &["plugin".into(), "install".into(), spec.clone()])
-                .context("running claude plugin install")?;
-            if !status.success() {
-                std::process::exit(status.code().unwrap_or(1));
-            }
-            let after = fleet::enabled_plugins(src);
-            let (mut changed, removed) = fleet::diff(&before, &after);
-            // claude may install without touching enablement; enable the
-            // matching keys ourselves so the fleet ends up consistent.
-            if changed.is_empty() {
-                for k in fleet::match_plugin_keys(spec, &fleet::keys(&[after])) {
-                    changed.insert(k, serde_json::json!(true));
-                }
-            }
-            if changed.is_empty() && removed.is_empty() {
-                println!("houston: nothing to propagate");
-                return Ok(());
-            }
-            for a in &accs[1..] {
-                fleet::patch_plugins(a, &changed, &removed).with_context(|| format!("account {}", a.id))?;
-            }
-            for k in fleet::keys(&[changed]) {
-                println!("✓ plugin {k:?} enabled in all {} accounts", accs.len());
-            }
-            Ok(())
+            // claude may install without touching enablement, so the keys
+            // matching the spec are re-asserted from the source: the fleet ends
+            // up with the source's enablement either way.
+            let out = fleet::add_and_propagate(
+                &accs,
+                Sub::Plugins,
+                |after| fleet::match_plugin_keys(spec, &fleet::keys(std::slice::from_ref(after))),
+                |src| {
+                    let status = fleet::run_claude(src, &["plugin".into(), "install".into(), spec.clone()])
+                        .context("running claude plugin install")?;
+                    if !status.success() {
+                        std::process::exit(status.code().unwrap_or(1));
+                    }
+                    Ok(())
+                },
+            )?;
+            report_add(Sub::Plugins, &accs, &out, "houston plugin uninstall")
         }
         Some(verb @ ("enable" | "disable")) => {
             let spec = args.get(1).ok_or_else(|| anyhow!("usage: houston plugin {verb} <spec>"))?;
-            let per: Vec<Obj> = accs.iter().map(fleet::enabled_plugins).collect();
+            let per = read_all(&accs, Sub::Plugins)?;
             let matched = fleet::match_plugin_keys(spec, &fleet::keys(&per));
             if matched.is_empty() {
                 return Err(anyhow!("no installed plugin matches {spec:?} (see: houston plugin ls)"));
             }
             let on = verb == "enable";
             let set: Obj = matched.iter().map(|k| (k.clone(), serde_json::json!(on))).collect();
-            for a in &accs {
-                fleet::patch_plugins(a, &set, &[]).with_context(|| format!("account {}", a.id))?;
+            let (changed, failed) = patch_everywhere(&accs, Sub::Plugins, &set, &[]);
+            if failed.is_empty() {
+                for k in &matched {
+                    println!("✓ plugin {k:?} {verb}d in all {} accounts ({} changed)", accs.len(), changed.len());
+                }
+                Ok(())
+            } else {
+                Err(anyhow!("{} account(s) could not be updated: {}", failed.len(), failed.join(", ")))
             }
-            for k in &matched {
-                println!("✓ plugin {k:?} {verb}d in all {} accounts", accs.len());
-            }
-            Ok(())
         }
         Some("uninstall") | Some("rm") => {
             let spec = args.get(1).ok_or_else(|| anyhow!("usage: houston plugin uninstall <spec>"))?;
-            let per: Vec<Obj> = accs.iter().map(fleet::enabled_plugins).collect();
+            let per = read_all(&accs, Sub::Plugins)?;
             let keys = fleet::match_plugin_keys(spec, &fleet::keys(&per));
-            // The files are shared, so one uninstall is enough; ignore its exit
-            // status (the plugin may already be gone) and clean enablement.
-            let _ = fleet::run_claude(&accs[0], &["plugin".into(), "uninstall".into(), spec.clone()]);
-            for a in &accs {
-                fleet::patch_plugins(a, &Obj::new(), &keys).with_context(|| format!("account {}", a.id))?;
+            // The files are shared, so one uninstall is enough.
+            let status = fleet::run_claude(&accs[0], &["plugin".into(), "uninstall".into(), spec.clone()])
+                .context("running claude plugin uninstall")?;
+            // Enablement is cleared even when claude failed: an entry for a
+            // plugin that is gone (or stays installed but off) is harmless to
+            // drop, and leaving it is how the accounts drift. The failure is
+            // still reported, below, through the exit code.
+            let (cleared, failed) = patch_everywhere(&accs, Sub::Plugins, &Obj::new(), &keys);
+            if cleared.is_empty() {
+                println!("houston: no account had {spec:?} enabled; no enablement to clear");
+            } else {
+                println!(
+                    "✓ plugin {spec:?}: enablement cleared in {} of {} accounts ({})",
+                    cleared.len(),
+                    accs.len(),
+                    cleared.join(", ")
+                );
             }
-            println!("✓ plugin {spec:?} removed from all {} accounts", accs.len());
-            Ok(())
+            if !status.success() {
+                let code = status.code().unwrap_or(1);
+                eprintln!("houston: claude plugin uninstall failed (exit {code}); the plugin files may still be installed");
+                std::process::exit(code);
+            }
+            if failed.is_empty() {
+                Ok(())
+            } else {
+                Err(anyhow!("{} account(s) could not be updated: {}", failed.len(), failed.join(", ")))
+            }
         }
         Some("marketplace") => {
             let mut a: Vec<String> = vec!["plugin".into(), "marketplace".into()];
@@ -330,22 +487,54 @@ pub fn plugin(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         None | Some("ls") | Some("list") => {
-            let per: Vec<Obj> = accs.iter().map(fleet::enabled_plugins).collect();
-            let names = fleet::keys(&per);
-            if names.is_empty() {
+            let per = read_each(&accs, Sub::Plugins);
+            let ok: Vec<Obj> = per.iter().filter_map(|r| r.as_ref().ok().cloned()).collect();
+            let names = fleet::keys(&ok);
+            if names.is_empty() && ok.len() == accs.len() {
                 println!("no plugins enabled. Install one:  houston plugin install <spec>");
                 return Ok(());
             }
-            print_table("PLUGIN", &names, &accs, |name, i| match per[i].get(name) {
-                Some(v) if fleet::is_enabled(v) => "on".into(),
-                Some(_) => "off".into(),
-                None => "—".into(),
+            print_table("PLUGIN", &names, &accs, |name, i| match &per[i] {
+                Ok(m) => match m.get(name) {
+                    Some(v) if fleet::is_enabled(v) => "on".into(),
+                    Some(_) => "off".into(),
+                    None => "—".into(),
+                },
+                Err(_) => "?".into(),
             });
+            print_unreadable(&accs, &per);
             Ok(())
         }
         Some(other) => Err(anyhow!(
             "unknown plugin subcommand: {other} \
              (install | enable | disable | uninstall | marketplace | ls)"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn scope_check_stops_at_the_double_dash() {
+        // `-s project` after `--` is the server's own argument.
+        assert!(!asks_for_non_user_scope(&s(&["foo", "--", "mytool", "-s", "project"])));
+        assert!(asks_for_non_user_scope(&s(&["foo", "-s", "project", "--", "mytool"])));
+        assert!(asks_for_non_user_scope(&s(&["foo", "--scope=local", "--", "x"])));
+        assert!(!asks_for_non_user_scope(&s(&["foo", "--scope", "user", "--", "x", "--scope", "local"])));
+        assert!(asks_for_non_user_scope(&s(&["foo", "--scope"])), "a scope flag with no value is not user");
+    }
+
+    #[test]
+    fn sync_key_is_the_positional_argument_wherever_it_sits() {
+        assert_eq!(sync_key(&s(&["permissions", "--from", "work"])).as_deref(), Some("permissions"));
+        assert_eq!(sync_key(&s(&["--from", "work", "permissions"])).as_deref(), Some("permissions"));
+        assert_eq!(sync_key(&s(&["--from", "work", "--apply", "env"])).as_deref(), Some("env"));
+        assert_eq!(sync_key(&s(&["--all", "--from", "work"])), None);
     }
 }

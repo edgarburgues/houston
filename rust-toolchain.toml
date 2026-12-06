@@ -1,0 +1,18 @@
+# One compiler for everyone: this machine, CI and the release build.
+#
+# CI used to run `rustup update stable` while local builds used whatever stable
+# was installed (1.94.1 against CI's 1.98 the first time it bit). A lint new in
+# the newer clippy took CI down on all three OSes with a local clippy that was
+# clean. Pinning makes "clippy is clean here" mean "clippy is clean in CI".
+#
+# 1.100.1 is what `rustup update stable` resolved to in CI when this was pinned
+# (2026-11-25 release), so pinning changes nothing CI-side today; the whole
+# workspace was checked with it (tests and clippy -D warnings) before pinning.
+# rustup installs it on first use in this directory.
+#
+# Moving it is a deliberate commit: bump the version, run the suite and clippy,
+# fix any new lints in the same commit.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["clippy"]

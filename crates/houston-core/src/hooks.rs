@@ -115,10 +115,28 @@ fn command_for(spec: &Spec) -> String {
     format!("houston hook {}", spec.verb)
 }
 
-/// Whether a settings hook entry is one of ours.
+/// Whether a settings hook entry is one of ours: the program is `houston` (bare,
+/// or a path to `houston` / `houston.exe`, quoted or not) and its first
+/// argument is `hook`, followed by a verb.
+///
+/// Containing the two words is not enough — `uninstall` deletes what this
+/// accepts, and `notify.ps1 houston hook done` or `my-houston hook x` are the
+/// user's.
 fn is_ours(cmd: &str) -> bool {
-    let c = cmd.to_ascii_lowercase();
-    c.contains("houston") && c.contains(" hook ")
+    let c = cmd.trim();
+    let (program, rest) = match c.strip_prefix('"') {
+        Some(q) => match q.split_once('"') {
+            Some((p, r)) => (p, r),
+            None => return false,
+        },
+        None => c.split_once(char::is_whitespace).unwrap_or((c, "")),
+    };
+    let name = program.rsplit(['/', '\\']).next().unwrap_or_default().to_ascii_lowercase();
+    if name != "houston" && name != "houston.exe" {
+        return false;
+    }
+    let mut args = rest.split_whitespace();
+    args.next().is_some_and(|a| a.eq_ignore_ascii_case("hook")) && args.next().is_some()
 }
 
 fn settings_path(a: &Account) -> Option<std::path::PathBuf> {
@@ -313,21 +331,29 @@ fn remove_all_ours(hooks: &mut Obj) -> Vec<String> {
     for event in events {
         let Some(mut entries) = hooks.get(&event).and_then(Value::as_array).cloned() else { continue };
         let mut removed = 0usize;
-        for entry in entries.iter_mut() {
+        // Which entries this pass emptied: only those are ours to prune.
+        let mut emptied = vec![false; entries.len()];
+        for (i, entry) in entries.iter_mut().enumerate() {
             if let Some(list) = entry.get_mut("hooks").and_then(|h| h.as_array_mut()) {
                 let before = list.len();
                 list.retain(|h| !is_ours(h.get("command").and_then(Value::as_str).unwrap_or_default()));
                 removed += before - list.len();
+                emptied[i] = before > 0 && list.is_empty();
             }
         }
         if removed == 0 {
             continue;
         }
-        // An entry whose hook list is now empty is a matcher pointing at nothing;
-        // an event whose entry list is empty is a key pointing at nothing.
-        entries.retain(|e| !e.get("hooks").and_then(Value::as_array).map(|l| l.is_empty()).unwrap_or(true));
+        // An entry whose hook list WE emptied is a matcher pointing at nothing;
+        // an event whose entry list is empty is a key pointing at nothing. An
+        // entry without a `hooks` list, or one the user left empty, is theirs.
+        let mut i = 0;
+        entries.retain(|_| {
+            i += 1;
+            !emptied[i - 1]
+        });
         if entries.is_empty() {
-            hooks.remove(&event);
+            hooks.shift_remove(&event);
         } else {
             hooks.insert(event.clone(), Value::Array(entries));
         }
@@ -531,5 +557,46 @@ mod tests {
         assert!(is_ours("C:\\Users\\x\\.local\\bin\\Houston.EXE Hook session-start"));
         assert!(!is_ours("my-own-thing.ps1"));
         assert!(!is_ours("houston statusline"), "the status line is not a hook");
+        assert!(is_ours(r#""C:\Program Files\Houston\houston.exe" hook rate-limit"#), "a quoted path");
+    }
+
+    /// `uninstall` deletes whatever `is_ours` accepts, so containing the two
+    /// words must not be enough.
+    #[test]
+    fn a_users_command_that_mentions_houston_is_not_ours() {
+        for theirs in [
+            "notify.ps1 houston hook done",
+            "my-houston hook x",
+            "echo houston hook > log.txt",
+            "houston-wrapper hook session-start",
+            "houston hook",
+        ] {
+            assert!(!is_ours(theirs), "{theirs}");
+        }
+    }
+
+    /// An entry without a `hooks` list (or one the user left empty) is not
+    /// something uninstall emptied, so it is not uninstall's to prune.
+    #[test]
+    fn uninstall_keeps_entries_it_did_not_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        let a = acct(d);
+        write(
+            d,
+            r#"{"hooks":{"SessionStart":[
+                 {"matcher":"odd","note":"no hooks key"},
+                 {"matcher":"empty","hooks":[]},
+                 {"hooks":[{"type":"command","command":"houston hook session-start"}]},
+                 {"matcher":"x","hooks":[{"type":"command","command":"notify.ps1 houston hook done"}]}
+               ]}}"#,
+        );
+        uninstall(std::slice::from_ref(&a));
+        let v = read(d);
+        let entries = v["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(entries.len(), 3, "only the entry uninstall emptied goes: {v}");
+        assert_eq!(entries[0]["note"], "no hooks key");
+        assert_eq!(entries[1]["matcher"], "empty");
+        assert_eq!(entries[2]["hooks"][0]["command"], "notify.ps1 houston hook done", "the user's look-alike stays");
     }
 }

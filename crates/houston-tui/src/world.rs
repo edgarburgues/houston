@@ -85,6 +85,16 @@ impl Palette {
     }
 }
 
+/// Which built-in preset a theme matches. The presets differ in kind — the
+/// blue one uses ANSI-256 indices, mono uses names — so the accent is enough.
+pub fn theme_preset(t: &Theme) -> &'static str {
+    if !t.accent.is_empty() && t.accent.bytes().all(|b| b.is_ascii_digit()) {
+        "blue"
+    } else {
+        "mono"
+    }
+}
+
 /// A change to Houston's own config, asked for by a widget and applied by `App`.
 ///
 /// Deliberately a small enum of NAMED intentions rather than a generic
@@ -111,6 +121,13 @@ pub struct World {
     pub cursor: usize,
     /// True until the first scan completes (widgets show a loading hint).
     pub scanning: bool,
+    /// Why the last scan failed, when it did. A scan that panicked used to
+    /// leave `scanning` set forever — "scanning…" on an empty list — with
+    /// nothing to say it had died.
+    pub scan_error: Option<String>,
+    /// A key (`R`) or a finished session asked for the chat list to be read
+    /// again. Raised here for the event loop to act on, like `live_wanted`.
+    pub scan_wanted: bool,
     /// A transient one-line message for the footer (an export path, an error).
     /// Cleared by the next action that sets it.
     pub status: String,
@@ -143,6 +160,12 @@ pub struct World {
     pub acc_cursor: usize,
     /// Resolved theme colors.
     pub palette: Palette,
+    /// Which built-in theme preset `App.cfg` currently matches ("blue" or
+    /// "mono"). Set by `App`, the owner of the config, so the Settings pane
+    /// reports the theme in use rather than re-reading the file from disk —
+    /// which said "mono" for a theme applied this session but not yet saved, or
+    /// one whose save had failed.
+    pub theme_preset: &'static str,
 }
 
 impl World {
@@ -154,6 +177,8 @@ impl World {
             visible: Vec::new(),
             cursor: 0,
             scanning: true,
+            scan_error: None,
+            scan_wanted: false,
             status: String::new(),
             live: Vec::new(),
             live_at: None,
@@ -163,6 +188,7 @@ impl World {
             accounts: Vec::new(),
             acc_cursor: 0,
             palette,
+            theme_preset: "mono",
         }
     }
 

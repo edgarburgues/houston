@@ -24,6 +24,7 @@
 
 use crate::accounts;
 use crate::launch::claude_bin;
+use crate::now_secs;
 use serde::{Deserialize, Serialize};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -50,6 +51,17 @@ pub struct Live {
     /// extend it, and a Houston that mapped it to an enum would show a session
     /// in an unknown state as nothing at all.
     pub status: String,
+    /// A background session's short id — what `claude --bg` prints and what
+    /// `attach`, `logs`, `stop` and `rm` take. Empty for interactive sessions.
+    pub id: String,
+    /// A background session's outcome (`done`, `failed` measured on 2.1.310),
+    /// separate from `status`: a finished session stays `idle` with its pid
+    /// alive until stopped. Verbatim for the same reason as `status`.
+    pub state: String,
+    /// What a session that cannot go on is waiting for, verbatim: a background
+    /// session at a permission prompt reads `status: waiting`, `waitingFor:
+    /// permission prompt`, `state: blocked` (measured on 2.1.310).
+    pub waiting_for: String,
 }
 
 impl Live {
@@ -90,26 +102,57 @@ impl Live {
 /// warning line printed before the JSON would otherwise turn every live session
 /// into no live sessions.
 pub fn parse(text: &str) -> Vec<Live> {
-    if let Ok(v) = serde_json::from_str::<Vec<Live>>(text) {
-        return v;
-    }
-    let start = text.find('[');
-    let end = text.rfind(']');
-    if let (Some(s), Some(e)) = (start, end) {
-        if e > s {
-            if let Ok(v) = serde_json::from_str::<Vec<Live>>(&text[s..=e]) {
-                return v;
+    parse_strict(text).unwrap_or_default()
+}
+
+/// The sessions array in `text`: the first `[` that starts a JSON array that
+/// is empty or holds objects, whatever comes before or after it. Trying each
+/// `[` in turn is what lets a `[warn] …` line before the payload through —
+/// taking the span from the first `[` to the last `]` would swallow it into
+/// the JSON and fail.
+fn find_array(text: &str) -> Option<Vec<serde_json::Value>> {
+    text.match_indices('[').find_map(|(i, _)| {
+        let mut values = serde_json::Deserializer::from_str(&text[i..]).into_iter::<serde_json::Value>();
+        match values.next()? {
+            Ok(serde_json::Value::Array(items)) if items.is_empty() || items.iter().any(|v| v.is_object()) => {
+                Some(items)
             }
+            _ => None,
         }
+    })
+}
+
+/// One session, decoded on its own so a malformed neighbour cannot take it
+/// down. A field of an unexpected type (`pid: null`, `state` as an object)
+/// degrades to its default instead of rejecting the session: a session read
+/// with a blank field is still a session, while a dropped one reads to the OS
+/// kernel as "ended".
+fn decode(v: &serde_json::Value) -> Option<Live> {
+    if let Ok(l) = serde_json::from_value::<Live>(v.clone()) {
+        return Some(l);
     }
-    Vec::new()
+    let o = v.as_object()?;
+    let s = |k: &str| o.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_string();
+    let n = |k: &str| o.get(k).and_then(|x| x.as_i64()).unwrap_or_default();
+    Some(Live {
+        pid: n("pid"),
+        cwd: s("cwd"),
+        kind: s("kind"),
+        started_at: n("startedAt"),
+        session_id: s("sessionId"),
+        name: s("name"),
+        status: s("status"),
+        id: s("id"),
+        state: s("state"),
+        waiting_for: s("waitingFor"),
+    })
 }
 
 /// The config dir to ask through: any account Houston manages, since they all
 /// share one `sessions/` registry. `None` means "let claude use its default",
 /// which is right for a machine with no Houston accounts and wrong everywhere
 /// else — see the module docs.
-fn query_config_dir() -> Option<std::path::PathBuf> {
+pub(crate) fn query_config_dir() -> Option<std::path::PathBuf> {
     let accs = accounts::load().unwrap_or_default();
     accs.iter().find_map(|a| a.resolve_config_dir().filter(|d| d.is_dir()))
 }
@@ -119,24 +162,50 @@ fn query_config_dir() -> Option<std::path::PathBuf> {
 /// output — means "no live information", which the UI shows as an unadorned
 /// mission list.
 pub fn list(timeout: Duration) -> Vec<Live> {
+    query(&["agents", "--json"], query_config_dir(), timeout).unwrap_or_default()
+}
+
+/// Every session claude knows, finished background sessions included
+/// (`agents --json --all`), or `None` when the question could not be asked.
+///
+/// The `None` is the point. `list` folds a failed query into "nothing is
+/// running", which is harmless for a marker and wrong for the OS kernel: there,
+/// a background session missing from the answer is evidence that it ended, and a
+/// claude that failed to start would otherwise read as every agent having died.
+///
+/// **Background sessions are per account.** Interactive sessions share one
+/// registry through the `sessions/` junction, but the `--bg` service keeps its
+/// jobs per config dir: measured on 2.1.310, a session started on one account is
+/// listed only when asking through that account, and `claude logs <id>` from
+/// another answers "No job matching". So the caller names the config dir.
+pub fn query_all_in(config_dir: Option<&std::path::Path>, timeout: Duration) -> Option<Vec<Live>> {
+    query(&["agents", "--json", "--all"], config_dir.map(|d| d.to_path_buf()).or_else(query_config_dir), timeout)
+}
+
+fn query(args: &[&str], config_dir: Option<std::path::PathBuf>, timeout: Duration) -> Option<Vec<Live>> {
     let mut cmd = Command::new(claude_bin());
-    cmd.args(["agents", "--json"]);
-    // Piped stdout and null stderr are not tidiness: this runs while a TUI owns
-    // the terminal, and a child writing to it would corrupt the screen.
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-    if let Some(dir) = query_config_dir() {
+    cmd.args(args);
+    if let Some(dir) = config_dir {
         cmd.env("CLAUDE_CONFIG_DIR", dir);
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    // `process::output` pipes every stream and hides the console window: this
+    // runs while a TUI owns the terminal, and a child writing to it would
+    // corrupt the screen.
     match crate::process::output(&mut cmd, timeout, 4 << 20) {
-        Ok(out) if out.status.success() => parse(&String::from_utf8_lossy(&out.stdout)),
-        _ => Vec::new(),
+        Ok(out) if out.status.success() => parse_strict(&String::from_utf8_lossy(&out.stdout)),
+        _ => None,
     }
+}
+
+/// `parse`, but saying whether there was an answer at all: `[]` is one; an
+/// error object, an empty stream, or an array none of whose entries could be
+/// read is not. The last case is the one that matters to the OS kernel: an
+/// answer it cannot read must never stand in for "no sessions", which it acts
+/// on by failing every running task.
+fn parse_strict(text: &str) -> Option<Vec<Live>> {
+    let items = find_array(text)?;
+    let live: Vec<Live> = items.iter().filter_map(decode).collect();
+    (items.is_empty() || !live.is_empty()).then_some(live)
 }
 
 // --- the snapshot on disk, so the first paint is not 1.2 s late ----------------
@@ -163,13 +232,6 @@ struct Snapshot {
 
 fn cache_path() -> std::path::PathBuf {
     crate::paths::store_dir().join("live-cache-v2.json")
-}
-
-fn now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 /// The last snapshot and how many seconds ago it was taken. Instant: one file
@@ -313,6 +375,59 @@ mod tests {
         assert_eq!(read_cached(), (Vec::new(), None));
 
         unsafe { std::env::remove_var("HOUSTON_HOME") };
+    }
+
+    /// `agents --json --all` on 2.1.310, trimmed: a finished background session
+    /// keeps its pid and reads `idle`, and only `state` says it is over.
+    #[test]
+    fn background_sessions_carry_their_short_id_and_state() {
+        let v = parse(
+            r#"[{"id":"26f2735e","cwd":"C:\\p","kind":"background","startedAt":1,
+                 "sessionId":"26f2735e-7618-4085-8860-01bbd6f7cc06","name":"x","state":"failed"},
+                {"pid":21184,"id":"eb8fbe7f","kind":"background","sessionId":"eb8fbe7f-fcfd",
+                 "name":"bg-probe","status":"idle","state":"done"},
+                {"pid":23196,"id":"c7e0c68c","kind":"background","sessionId":"c7e0c68c-86de",
+                 "name":"os-measure-perm2","status":"waiting","waitingFor":"permission prompt","state":"blocked"}]"#,
+        );
+        assert_eq!(v[0].id, "26f2735e");
+        assert_eq!(v[0].state, "failed");
+        assert_eq!(v[1].state, "done");
+        assert_eq!(v[1].status, "idle", "done and idle are two different fields");
+        assert_eq!(v[2].waiting_for, "permission prompt");
+        assert_eq!(v[2].state, "blocked");
+    }
+
+    #[test]
+    fn a_failed_query_is_not_an_empty_one() {
+        assert_eq!(parse_strict("[]"), Some(Vec::new()), "no sessions is an answer");
+        assert_eq!(parse_strict(""), None);
+        assert_eq!(parse_strict(r#"{"error":"unknown flag"}"#), None);
+        assert_eq!(parse_strict(REAL).map(|v| v.len()), Some(1));
+    }
+
+    /// B2: one malformed entry used to fail the whole `Vec<Live>` decode, and
+    /// `parse_strict` still said "there was an array" — so the kernel read
+    /// `Some([])`, "no sessions", and failed every running task after the grace.
+    #[test]
+    fn one_malformed_session_does_not_erase_the_others() {
+        let text = r#"[{"id":"aa11bb22","pid":null,"state":"done","sessionId":"s1"},
+                       {"id":"cc33dd44","pid":7,"state":{"odd":true},"name":"os-w-1"},
+                       {"id":"ee55ff66","pid":8,"state":"blocked"}]"#;
+        let v = parse_strict(text).expect("an answer, not a failed query");
+        assert_eq!(v.len(), 3, "every session survives: {v:?}");
+        assert_eq!((v[0].id.as_str(), v[0].pid, v[0].state.as_str()), ("aa11bb22", 0, "done"));
+        assert_eq!((v[1].pid, v[1].state.as_str(), v[1].name.as_str()), (7, "", "os-w-1"), "a bad field degrades");
+        assert_eq!(v[2].state, "blocked");
+    }
+
+    /// A bracketed log prefix before the payload: first-`[`-to-last-`]` took
+    /// `[warn] … [ … ]` as the JSON and read every session as gone.
+    #[test]
+    fn a_bracketed_notice_before_the_payload_is_skipped() {
+        let noisy = format!("[warn] something odd [1/2]\n{REAL}\n");
+        assert_eq!(parse_strict(&noisy).map(|v| v.len()), Some(1));
+        assert_eq!(parse_strict("[warn] no payload at all"), None, "a notice alone is not an answer");
+        assert_eq!(parse_strict("[1, 2]"), None, "an array of no sessions at all is not an answer");
     }
 
     #[test]
