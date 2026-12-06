@@ -95,21 +95,42 @@ fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
     Ok(f)
 }
 
-/// Replace a file's inherited ACL with a single grant to the current user.
+/// The broad groups that must never keep access to a private file: Everyone,
+/// Authenticated Users and BUILTIN\Users. By SID, so it works whatever language
+/// Windows names them in.
+#[cfg(windows)]
+const BROAD_GROUPS: [&str; 3] = ["*S-1-1-0", "*S-1-5-11", "*S-1-5-32-545"];
+
+/// Make a file or folder private to the current user.
+///
+/// What this guarantees: no inherited entries, full control for the current
+/// user, and no entry for any of `BROAD_GROUPS` — so no other ordinary account
+/// can read it. What it does NOT do is empty the DACL of everything else:
+/// `/inheritance:r` drops only INHERITED entries, so where a folder was created
+/// with explicit ones (a parent with nothing inheritable, as on CI runners,
+/// gets the token's default DACL), SYSTEM and Administrators stay. Those can
+/// read any file on the machine anyway. An earlier comment here claimed it
+/// "leaves nobody else on the DACL"; a CI run showed otherwise.
 #[cfg(windows)]
 fn restrict_to_owner_windows(path: &Path) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let Ok(user) = std::env::var("USERNAME") else { return };
-    // /inheritance:r drops inherited entries; /grant:r replaces any grant for
-    // this user with full control and leaves nobody else on the DACL.
-    let _ = std::process::Command::new("icacls")
-        .arg(path)
-        .args(["/inheritance:r", "/grant:r", &format!("{user}:F"), "/q"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    let icacls = |args: &[&str]| {
+        let _ = std::process::Command::new("icacls")
+            .arg(path)
+            .args(args)
+            .arg("/q")
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    };
+    icacls(&["/inheritance:r", "/grant:r", &format!("{user}:F")]);
+    // Explicit grants to the broad groups survive `/inheritance:r`.
+    let mut remove = vec!["/remove:g"];
+    remove.extend(BROAD_GROUPS);
+    icacls(&remove);
 }
 
 /// Make sure `dir` exists, and make owner-only ONLY the directories this call
@@ -338,12 +359,45 @@ mod tests {
         mission(&mission_at(&src), &users.join("a.md")).unwrap();
         assert_eq!(aces(&users), before, "exporting changed the ACL of a folder the user chose");
 
-        // A folder the export itself creates IS made owner-only: one entry.
+        // A folder the export itself creates IS made private: nothing inherited,
+        // full control for the current user. (Explicit SYSTEM/Administrators may
+        // remain where the folder was born with them — see
+        // `restrict_to_owner_windows`; the broad groups are covered below.)
         let made = users.join("houston-made");
         mission(&mission_at(&src), &made.join("a.md")).unwrap();
         let made_aces = aces(&made);
-        assert_eq!(made_aces.len(), 1, "a folder Houston created is not owner-only: {made_aces:?}");
-        assert!(!made_aces[0].contains("(I)"), "a folder Houston created still inherits: {made_aces:?}");
+        assert!(made_aces.iter().all(|a| !a.contains("(I)")), "a folder Houston created still inherits: {made_aces:?}");
+        let me = std::env::var("USERNAME").unwrap().to_lowercase();
+        assert!(
+            made_aces.iter().any(|a| a.to_lowercase().contains(&format!("\\{me}:")) && a.contains("(F)")),
+            "the current user has no full control on a folder Houston created: {made_aces:?}"
+        );
+    }
+
+    /// An explicit grant to a broad group survives `/inheritance:r`, so making a
+    /// path private has to remove it on purpose. Built by hand: a folder whose
+    /// only entry is an explicit read for BUILTIN\Users (by SID, so the test does
+    /// not depend on the language Windows names the group in).
+    #[cfg(windows)]
+    #[test]
+    fn making_a_path_private_drops_explicit_broad_groups() {
+        let icacls = |p: &Path, args: &[&str]| {
+            let out = std::process::Command::new("icacls").arg(p).args(args).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("private");
+        std::fs::create_dir(&p).unwrap();
+        icacls(&p, &["/inheritance:r", "/grant:r", "*S-1-5-32-545:(R)"]);
+        let users_only = icacls(&p, &[]).lines().filter(|l| l.contains(":(")).count();
+        assert_eq!(users_only, 1, "precondition: one explicit entry, for Users: {}", icacls(&p, &[]));
+
+        restrict_to_owner_windows(&p);
+        let after = icacls(&p, &[]);
+        let me = std::env::var("USERNAME").unwrap().to_lowercase();
+        let entries: Vec<&str> = after.lines().filter(|l| l.contains(":(")).collect();
+        assert_eq!(entries.len(), 1, "something besides the owner is left: {after}");
+        assert!(entries[0].to_lowercase().contains(&format!("\\{me}:")), "the one entry left is not the owner: {after}");
     }
 
     #[test]
