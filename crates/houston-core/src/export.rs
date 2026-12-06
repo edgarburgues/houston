@@ -307,27 +307,43 @@ mod tests {
     }
 
     /// B9: exporting into a folder the user chose must not touch its ACL.
+    ///
+    /// Compared before/after rather than by looking for inherited `(I)` entries:
+    /// whether a new folder inherits depends on its parent, and on the CI runner
+    /// the temp dir has no inheritable entries, so a fresh folder gets explicit
+    /// ones from the token's default DACL. An earlier version made "inherits" a
+    /// precondition and failed there before testing anything.
     #[cfg(windows)]
     #[test]
     fn exporting_into_an_existing_folder_leaves_its_acl_alone() {
-        let acl = |p: &Path| {
+        // The ACE lines of `icacls <p>`: the first follows the path, the rest are
+        // indented under it; the trailing summary line has no ":(".
+        let aces = |p: &Path| -> Vec<String> {
             let out = std::process::Command::new("icacls").arg(p).output().unwrap();
-            String::from_utf8_lossy(&out.stdout).into_owned()
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            let path = p.display().to_string();
+            text.lines()
+                .filter(|l| l.contains(":("))
+                .map(|l| l.trim_start_matches(path.as_str()).trim().to_string())
+                .collect()
         };
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("t.jsonl");
         std::fs::write(&src, r#"{"type":"user","message":{"content":"hola"}}"#).unwrap();
         let users = dir.path().join("Desktop");
         std::fs::create_dir_all(&users).unwrap();
-        assert!(acl(&users).contains("(I)"), "precondition: the folder inherits: {}", acl(&users));
+        let before = aces(&users);
+        assert!(before.len() > 1, "precondition: more than one principal on the folder: {before:?}");
 
         mission(&mission_at(&src), &users.join("a.md")).unwrap();
-        assert!(acl(&users).contains("(I)"), "the user's folder lost its inherited ACL: {}", acl(&users));
+        assert_eq!(aces(&users), before, "exporting changed the ACL of a folder the user chose");
 
-        // A folder the export itself creates IS made owner-only.
+        // A folder the export itself creates IS made owner-only: one entry.
         let made = users.join("houston-made");
         mission(&mission_at(&src), &made.join("a.md")).unwrap();
-        assert!(!acl(&made).contains("(I)"), "a folder Houston created stays owner-only: {}", acl(&made));
+        let made_aces = aces(&made);
+        assert_eq!(made_aces.len(), 1, "a folder Houston created is not owner-only: {made_aces:?}");
+        assert!(!made_aces[0].contains("(I)"), "a folder Houston created still inherits: {made_aces:?}");
     }
 
     #[test]
