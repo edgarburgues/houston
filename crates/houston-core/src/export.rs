@@ -375,29 +375,41 @@ mod tests {
     }
 
     /// An explicit grant to a broad group survives `/inheritance:r`, so making a
-    /// path private has to remove it on purpose. Built by hand: a folder whose
-    /// only entry is an explicit read for BUILTIN\Users (by SID, so the test does
-    /// not depend on the language Windows names the group in).
+    /// path private has to remove it on purpose.
+    ///
+    /// The folder gets an explicit read-only grant for BUILTIN\Users (by SID).
+    /// It is recognised by its rights, `:(R)` with no inheritance flags — the
+    /// only such entry — rather than by name, which Windows localises, and
+    /// nothing is assumed about what ELSE the folder holds: on the CI runner a
+    /// new folder also carries explicit SYSTEM/Administrators/owner entries,
+    /// which a first version of this test assumed away.
     #[cfg(windows)]
     #[test]
     fn making_a_path_private_drops_explicit_broad_groups() {
-        let icacls = |p: &Path, args: &[&str]| {
-            let out = std::process::Command::new("icacls").arg(p).args(args).output().unwrap();
-            String::from_utf8_lossy(&out.stdout).into_owned()
+        let entries = |p: &Path| -> Vec<String> {
+            let out = std::process::Command::new("icacls").arg(p).output().unwrap();
+            let path = p.display().to_string();
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|l| l.contains(":("))
+                .map(|l| l.trim_start_matches(path.as_str()).trim().to_string())
+                .collect()
         };
+        let users_read = |es: &[String]| es.iter().any(|e| e.ends_with(":(R)"));
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("private");
         std::fs::create_dir(&p).unwrap();
-        icacls(&p, &["/inheritance:r", "/grant:r", "*S-1-5-32-545:(R)"]);
-        let users_only = icacls(&p, &[]).lines().filter(|l| l.contains(":(")).count();
-        assert_eq!(users_only, 1, "precondition: one explicit entry, for Users: {}", icacls(&p, &[]));
+        std::process::Command::new("icacls").arg(&p).args(["/grant", "*S-1-5-32-545:(R)"]).output().unwrap();
+        assert!(users_read(&entries(&p)), "precondition: an explicit read for Users: {:?}", entries(&p));
 
         restrict_to_owner_windows(&p);
-        let after = icacls(&p, &[]);
+        let after = entries(&p);
+        assert!(!users_read(&after), "the explicit grant to Users survived: {after:?}");
         let me = std::env::var("USERNAME").unwrap().to_lowercase();
-        let entries: Vec<&str> = after.lines().filter(|l| l.contains(":(")).collect();
-        assert_eq!(entries.len(), 1, "something besides the owner is left: {after}");
-        assert!(entries[0].to_lowercase().contains(&format!("\\{me}:")), "the one entry left is not the owner: {after}");
+        assert!(
+            after.iter().any(|e| e.to_lowercase().contains(&format!("\\{me}:")) && e.contains("(F)")),
+            "the owner has no full control: {after:?}"
+        );
     }
 
     #[test]
