@@ -236,33 +236,47 @@ fn an_oversized_reply_is_refused_not_buffered() {
 /// the module. Charged to the first call's timeout, a big enough plugin was
 /// killed before it ever answered, then recompiled and killed again on every
 /// call. Startup now has its own budget, marked by a ready line.
+///
+/// The proof needs startup to take longer than the call timeout, and how long a
+/// given module takes to compile depends on the machine: 1500 functions took
+/// well over 150 ms here and 62 ms on GitHub's arm64 runner, which failed the
+/// v2.2.0 release build as "too fast to prove anything". So the module grows
+/// (×4 per round) until it is slow enough to prove the point on THIS machine.
 #[test]
 fn compiling_a_big_module_does_not_eat_the_first_call_timeout() {
+    const CALL_TIMEOUT: Duration = Duration::from_millis(150);
     let reply = r#"{"title":"big"}"#;
-    let mut funcs = String::new();
-    for i in 0..1500 {
-        funcs.push_str(&format!(
-            "  (func $f{i} (param i32) (result i32) local.get 0 i32.const {i} i32.mul i32.const 7 i32.xor i32.const 3 i32.rotl)\n"
-        ));
-    }
-    let wat = format!(
-        r#"(module
+    let mut n = 1500;
+    loop {
+        let mut funcs = String::new();
+        for i in 0..n {
+            funcs.push_str(&format!(
+                "  (func $f{i} (param i32) (result i32) local.get 0 i32.const {i} i32.mul i32.const 7 i32.xor i32.const 3 i32.rotl)\n"
+            ));
+        }
+        let wat = format!(
+            r#"(module
   (memory (export "memory") 1)
   (data (i32.const 1024) "{d}")
 {funcs}
   (func (export "houston_alloc") (param i32) (result i32) (i32.const 8192))
   (func (export "houston_call") (param i32) (param i32) (result i64) (i64.const {p})))"#,
-        d = wat_bytes(reply),
-        p = packed(1024, reply.len()),
-    );
-    let (host, _dir) = host_for(&wat, Duration::from_millis(150));
-    let t = Instant::now();
-    let r = host.call(&render()).expect("startup has its own budget; the call itself is instant");
-    let first = t.elapsed();
-    assert_eq!(r.title.as_deref(), Some("big"));
-    // Prove the test means something: startup really took longer than the
-    // call timeout, so with the old accounting this call would have failed.
-    assert!(first > Duration::from_millis(150), "the module compiled too fast to prove anything: {first:?}");
+            d = wat_bytes(reply),
+            p = packed(1024, reply.len()),
+        );
+        let (host, _dir) = host_for(&wat, CALL_TIMEOUT);
+        let t = Instant::now();
+        let r = host.call(&render()).expect("startup has its own budget; the call itself is instant");
+        let first = t.elapsed();
+        assert_eq!(r.title.as_deref(), Some("big"));
+        // Proven once startup really took longer than the call timeout: with
+        // the old accounting, this very call would have failed.
+        if first > CALL_TIMEOUT {
+            return;
+        }
+        assert!(n < 100_000, "even {n} functions compiled in {first:?}: cannot prove anything here");
+        n *= 4;
+    }
 }
 
 /// Whether a pid is still a running process (best effort, per platform).

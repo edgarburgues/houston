@@ -23,7 +23,11 @@ permissions:
 jobs:
   build:
     strategy:
-      fail-fast: true
+      # Every platform runs to the end even when one fails: `publish` needs ALL
+      # of them, so nothing ships either way, and one run shows every failure.
+      # With fail-fast the first v2.2.0 attempt lost four platforms to one
+      # flaky arm64 test and said nothing about them.
+      fail-fast: false
       matrix:
         include:
           - runner: ubuntu-latest
